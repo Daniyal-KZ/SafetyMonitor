@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 
 from .classes import RULE_CLASSES
+
+CONFIRM_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ def iou(a, b) -> float:
 
 
 def missing_equipment(detections: list[BoxDetection], required: tuple[str, ...], frame_shape,
-                      imgsz: int = 800) -> list[tuple[BoxDetection, tuple[str, ...]]]:
+                      imgsz: int = 800, *, infer_absence: bool = True) -> list[tuple[BoxDetection, tuple[str, ...]]]:
     """Use direct NO labels, plus conservative absence checks on visible people."""
     people = [d for d in detections if d.name == "PERSON" and d.confidence >= 0.5]
     present = [set() for _ in people]
@@ -76,7 +77,7 @@ def missing_equipment(detections: list[BoxDetection], required: tuple[str, ...],
         visible = min(x1, y1) > 2 and x2 < width-2 and y2 < height-2
         crowded = any(index != other and iou(person.box, p.box) > 0.25 for other, p in enumerate(people))
         missing = [rule for rule in required if rule in explicit[index]]
-        if visible and not crowded:
+        if infer_absence and visible and not crowded:
             for rule in required:
                 minimum_height = {"helmet": 140, "vest": 140, "gloves": 240, "glasses": 300}[rule]
                 name = RULE_CLASSES[rule]
@@ -99,7 +100,7 @@ class Track:
 
 
 class ViolationTracker:
-    def __init__(self, confirm_seconds: float = 30.0, min_samples: int = 5, cooldown: float = float('inf')):
+    def __init__(self, confirm_seconds: float = CONFIRM_SECONDS, min_samples: int = 5, cooldown: float = float('inf')):
         self.confirm_seconds, self.min_samples, self.cooldown = confirm_seconds, min_samples, cooldown
         self.tracks: dict[int, Track] = {}
         self.next_id = 1
@@ -169,29 +170,3 @@ def draw_detections(frame, detections: list[BoxDetection]):
     return output
 
 
-def event_image(frame, detections, box, caption):
-    annotated = draw_detections(frame, detections)
-    x1, y1, x2, y2 = map(int, box)
-    cv2.rectangle(annotated, (x1, y1), (x2, y2), (30, 30, 240), 3)
-    image = Image.fromarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
-    try:
-        font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 17)
-    except OSError:
-        font = ImageFont.load_default(size=17)
-    # Caption on a separate panel never hides the evidence in the frame.
-    lines = []
-    draw = ImageDraw.Draw(image)
-    for paragraph in caption.split("\n"):
-        line = ""
-        for word in paragraph.split():
-            candidate = (line + " " + word).strip()
-            if line and draw.textlength(candidate, font=font) > image.width-20:
-                lines.append(line)
-                line = word
-            else:
-                line = candidate
-        lines.append(line)
-    canvas = Image.new("RGB", (image.width, image.height + len(lines)*23+16), "#18202a")
-    canvas.paste(image)
-    ImageDraw.Draw(canvas).multiline_text((10, image.height+8), "\n".join(lines), font=font, fill="white", spacing=5)
-    return cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)

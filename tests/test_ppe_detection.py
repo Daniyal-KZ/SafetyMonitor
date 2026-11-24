@@ -152,20 +152,20 @@ class WorkerMergeTests(unittest.TestCase):
         return Detection(self.frame, "RF-DETR", 0, violation_counts=(),
                          observations=((PERSON, missing),), boxes=(PERSON,), required=("helmet", "vest"))
 
-    def test_confirmation_waits_30_seconds_and_acknowledges_each_kind_separately(self):
+    def test_confirmation_waits_20_seconds_and_acknowledges_each_kind_separately(self):
         worker = self.make_dormant_worker()
-        for second in range(30):
+        for second in range(20):
             self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, second)[0], ())
-        counts, status, callback = worker._confirm(self.observation(), self.frame, self.context, 30)
+        counts, status, callback = worker._confirm(self.observation(), self.frame, self.context, 20)
         self.assertEqual(dict(counts), {"no_helmet": 1, "no_vest": 1})
         # A failed database write leaves the same confirmed event available.
-        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, self.context, 31)[0]),
+        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, self.context, 21)[0]),
                          dict(counts))
         callback("no_helmet")
-        next_counts = worker._confirm(self.observation(), self.frame, self.context, 32)[0]
+        next_counts = worker._confirm(self.observation(), self.frame, self.context, 22)[0]
         self.assertEqual(next_counts, (("no_vest", 1),))
         callback("no_vest")
-        self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, 33)[0], ())
+        self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, 23)[0], ())
 
     def test_rule_change_resets_confirmation_and_discards_old_acknowledgement(self):
         worker = self.make_dormant_worker()
@@ -175,9 +175,9 @@ class WorkerMergeTests(unittest.TestCase):
         worker._requested_context = new_context
         old_callback("no_helmet")
         self.assertEqual(worker._acknowledgements, [])
-        for second in range(31, 61):
+        for second in range(31, 51):
             self.assertEqual(worker._confirm(self.observation(), self.frame, new_context, second)[0], ())
-        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, new_context, 61)[0]),
+        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, new_context, 51)[0]),
                          {"no_helmet": 1, "no_vest": 1})
 
     def test_delayed_acknowledgement_does_not_suppress_a_new_absence_episode(self):
@@ -191,34 +191,34 @@ class WorkerMergeTests(unittest.TestCase):
                           observations=((PERSON, ()),), boxes=(PERSON, helmet), required=("helmet",))
         for second in range(31, 37):
             self.assertEqual(worker._confirm(clear, self.frame, self.context, second)[0], ())
-        for second in range(37, 67):
+        for second in range(37, 57):
             self.assertEqual(worker._confirm(missing, self.frame, self.context, second)[0], ())
         # Saving the first event took until the next episode was about to qualify.
         old_callback("no_helmet")
-        counts, _, new_callback = worker._confirm(missing, self.frame, self.context, 67)
+        counts, _, new_callback = worker._confirm(missing, self.frame, self.context, 57)
         self.assertEqual(counts, (("no_helmet", 1),))
         new_callback("no_helmet")
-        self.assertEqual(worker._confirm(missing, self.frame, self.context, 68)[0], ())
+        self.assertEqual(worker._confirm(missing, self.frame, self.context, 58)[0], ())
 
     def test_delayed_acknowledgement_cannot_match_reused_ids_after_inference_reset(self):
         worker = self.make_dormant_worker()
         for second in range(31):
             _, _, old_callback = worker._confirm(self.observation(), self.frame, self.context, second)
         worker._tracking_context = None  # An inference outage clears temporal evidence.
-        for second in range(31, 61):
+        for second in range(31, 51):
             self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, second)[0], ())
         old_callback("no_helmet")
-        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, self.context, 61)[0]),
+        self.assertEqual(dict(worker._confirm(self.observation(), self.frame, self.context, 51)[0]),
                          {"no_helmet": 1, "no_vest": 1})
 
     def test_recovery_breaks_confirmation(self):
         worker = self.make_dormant_worker()
-        for second in range(29):
+        for second in range(19):
             worker._confirm(self.observation(), self.frame, self.context, second)
-        self.assertEqual(worker._confirm(self.observation(()), self.frame, self.context, 29)[0], ())
-        for second in range(30, 60):
+        self.assertEqual(worker._confirm(self.observation(()), self.frame, self.context, 19)[0], ())
+        for second in range(20, 40):
             self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, second)[0], ())
-        self.assertTrue(worker._confirm(self.observation(), self.frame, self.context, 60)[0])
+        self.assertTrue(worker._confirm(self.observation(), self.frame, self.context, 40)[0])
 
     def test_inflight_frame_does_not_publish_after_model_or_rule_change(self):
         first_started, release_first = threading.Event(), threading.Event()

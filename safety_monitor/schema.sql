@@ -43,6 +43,24 @@ BEGIN
     END IF;
 END $$;
 
+-- Identity belongs to the recorded observation, not the current personnel
+-- card. Do not cascade deletes or renames into historical evidence.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM schema_version WHERE version=6) THEN
+        ALTER TABLE events ADD COLUMN worker_id integer
+            CHECK (worker_id IS NULL OR worker_id BETWEEN 1000 AND 9999);
+        ALTER TABLE events ADD COLUMN worker_name text NOT NULL DEFAULT '';
+        ALTER TABLE events ADD COLUMN incident_key text
+            CHECK (incident_key IS NULL OR length(incident_key) BETWEEN 1 AND 200);
+        ALTER TABLE events ADD CONSTRAINT events_worker_count_check
+            CHECK ((worker_id IS NULL AND incident_key IS NULL) OR object_count=1);
+        CREATE UNIQUE INDEX events_incident_key_idx
+            ON events(camera_id, kind, incident_key) WHERE incident_key IS NOT NULL;
+        INSERT INTO schema_version(version) VALUES (6);
+    END IF;
+END $$;
+
 -- Retain inspector identity for journal history while allowing a deleted
 -- login to be used by a new account with a different ID and no assignments.
 DO $$

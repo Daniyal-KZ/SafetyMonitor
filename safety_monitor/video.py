@@ -19,14 +19,16 @@ import numpy as np
 from PIL import Image
 
 from .models import Camera
+from .camera_devices import camera_backend
 from .detection import AnalysisWorker
 from .classes import RULE_CLASSES
+from .theme import BORDER, MUTED, SURFACE, TEXT, font
 
 
 _VIDEO_BACKGROUND = "#17191C"
-_BORDER_COLOR = ("#B8BDC5", "#4B5058")
-_CARD_COLOR = ("#FFFFFF", "#292C31")
-_MUTED_COLOR = ("#565D68", "#C1C5CC")
+_BORDER_COLOR = BORDER
+_CARD_COLOR = SURFACE
+_MUTED_COLOR = MUTED
 _FRAME_INTERVAL_MS = 66
 _OPEN_TIMEOUT_MS = 5000
 _READ_TIMEOUT_MS = 3000
@@ -42,6 +44,7 @@ class _FramePacket:
     frame: np.ndarray | None
     state: str
     status: str
+    captured_at: float = 0.0
 
 
 def _is_rtsp(source: int | str | None) -> bool:
@@ -133,7 +136,8 @@ class _CaptureWorker:
                 return
             with self._packet_lock:
                 self._sequence += 1
-                self._packet = _FramePacket(generation, self._sequence, frame, state, status)
+                self._packet = _FramePacket(generation, self._sequence, frame, state, status,
+                                            time.monotonic())
 
     def _run(self) -> None:
         previous_generation = 0
@@ -199,7 +203,7 @@ class _CaptureWorker:
                         os.environ.pop(option_name, None)
                     else:
                         os.environ[option_name] = previous
-            backend = cv2.CAP_DSHOW if isinstance(source, int) and os.name == "nt" else cv2.CAP_ANY
+            backend = camera_backend() if isinstance(source, int) else cv2.CAP_ANY
             return capture.open(source, backend)
         finally:
             _FFMPEG_OPEN_LOCK.release()
@@ -210,6 +214,8 @@ class _CaptureWorker:
             self._capture = capture
         try:
             if not self._open_capture(capture, generation, source, transport):
+                if isinstance(source, int):
+                    return "Камера недоступна. Проверьте подключение и разрешение на доступ к камере."
                 return "Не удалось подключиться. Проверьте адрес, учётные данные и сеть."
             if not self._is_current(generation):
                 return None
@@ -259,19 +265,25 @@ class _CaptureWorker:
 
 
 class VideoPlayerFrame(ctk.CTkFrame):
-    """A square camera tile that renders only real source frames."""
+    """A camera viewport with fixed chrome and aspect-preserving video."""
+
+    # Logical pixels outside the video area: title 30, detail 20, borders 2.
+    CHROME_HEIGHT = 52
+    COMPACT_CHROME_HEIGHT = 32
 
     def __init__(
         self, master, on_status: Callable[[str, str], None] | None = None,
         reconnect_seconds: float = 5.0, on_analysis=None, model_path: str = "best.pt", **kwargs
     ) -> None:
         kwargs.setdefault("fg_color", _CARD_COLOR)
-        kwargs.setdefault("corner_radius", 0)
+        kwargs.setdefault("corner_radius", 5)
         kwargs.setdefault("border_width", 1)
         kwargs.setdefault("border_color", _BORDER_COLOR)
         super().__init__(master, **kwargs)
         self.camera: Camera | None = None
         self.workspace_name = ""
+        self.workspace_id = ""
+        self.worker_ids: tuple[int, ...] = ()
         self.state = "disconnected"
         self.on_status = on_status
         self.on_analysis = on_analysis
@@ -290,6 +302,7 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self._cached_frame: np.ndarray | None = None
         self._last_render_key: tuple | None = None
         self._last_status = "Отключено"
+        self._compact = False
         self._placeholder = ctk.CTkImage(
             light_image=Image.new("RGB", (1, 1), _VIDEO_BACKGROUND), size=(1, 1)
         )
@@ -297,36 +310,56 @@ class VideoPlayerFrame(ctk.CTkFrame):
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
+        self.grid_propagate(False)
         header = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0, height=30)
-        header.grid(row=0, column=0, padx=10, pady=(4, 2), sticky="ew")
+        header.grid(row=0, column=0, padx=1, pady=(1, 0), sticky="ew")
+        header.grid_propagate(False)
         header.grid_columnconfigure(0, weight=1)
+        header.grid_rowconfigure(0, weight=1)
         self.name_label = ctk.CTkLabel(
-            header, text="Камера", anchor="w", height=24,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            header, text="Камера", anchor="w", height=24, width=1,
+            font=font(13, "bold"), text_color=TEXT,
         )
-        self.name_label.grid(row=0, column=0, sticky="ew")
+        self.name_label.grid(row=0, column=0, sticky="ew", padx=(8, 4))
         self.status_label = ctk.CTkLabel(
-            header, text="● Отключено", text_color=_MUTED_COLOR, height=24,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            header, text="●", text_color=_MUTED_COLOR, height=24, width=16,
+            font=font(12),
         )
-        self.status_label.grid(row=0, column=1, padx=(8, 0), sticky="e")
+        self.status_label.grid(row=0, column=1, padx=(0, 8), sticky="e")
 
         self.video_area = ctk.CTkFrame(self, fg_color=_VIDEO_BACKGROUND, corner_radius=0)
         self.video_area.grid(row=1, column=0, padx=1, sticky="nsew")
+        self.video_area.grid_propagate(False)
         self.video_area.grid_columnconfigure(0, weight=1)
         self.video_area.grid_rowconfigure(0, weight=1)
         self.video_label = ctk.CTkLabel(
             self.video_area, text="Нет подключения", image=self._placeholder,
             text_color="#BBC0C8", fg_color=_VIDEO_BACKGROUND, width=1, height=1,
-            compound="center", font=ctk.CTkFont(family="Segoe UI", size=13),
+            compound="center", font=font(),
         )
         self.video_label.grid(row=0, column=0)
+        footer = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0, height=20)
+        self._footer = footer
+        footer.grid(row=2, column=0, padx=1, pady=(0, 1), sticky="ew")
+        footer.grid_propagate(False)
+        footer.grid_columnconfigure(0, weight=1)
+        footer.grid_rowconfigure(0, weight=1)
         self.source_label = ctk.CTkLabel(
-            self, text="Отключено", anchor="w", height=24, text_color=_MUTED_COLOR,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            footer, text="Отключено", anchor="w", width=1, height=20, text_color=_MUTED_COLOR,
+            font=font(12),
         )
-        self.source_label.grid(row=2, column=0, padx=10, pady=3, sticky="ew")
+        self.source_label.grid(row=0, column=0, padx=8, sticky="ew")
         self._schedule_tick()
+
+    def set_compact(self, enabled: bool) -> None:
+        """Leave more room for video in a dense wall; keep title and state dot."""
+        enabled = bool(enabled)
+        self._compact = enabled
+        if enabled:
+            self._footer.grid_remove()
+        else:
+            self._footer.grid()
+        self.video_area.grid_configure(pady=(0, 1) if enabled else 0)
 
     @property
     def cap(self) -> cv2.VideoCapture | None:
@@ -419,7 +452,10 @@ class VideoPlayerFrame(ctk.CTkFrame):
             if packet is not None and packet.generation == self._generation and packet.frame is not None:
                 required = tuple(rule for rule in RULE_CLASSES
                                  if self.camera and getattr(self.camera.rules, rule))
-                signature = self._generation, required, self.model_path
+                roster = tuple(sorted(self.worker_ids))
+                camera_context = ((self.workspace_id, self.camera.source, self.camera.transport)
+                                  if self.workspace_id and self.camera else None)
+                signature = self._generation, required, self.model_path, roster, camera_context
                 if (self._analysis_context is None or
                         self._analysis_context[:-1] != signature):
                     self._analysis_epoch += 1
@@ -435,7 +471,9 @@ class VideoPlayerFrame(ctk.CTkFrame):
                     if (now - self._last_analysis_submit >= 0.2 and
                             analysis_key != self._last_analysis_packet):
                         self._analysis.submit(analysis_key, packet.frame,
-                                              required=required, model_path=self.model_path)
+                                              required=required, model_path=self.model_path,
+                                              worker_ids=roster, captured_at=packet.captured_at or now,
+                                              camera_context=camera_context)
                         self._last_analysis_submit = now
                         self._last_analysis_packet = analysis_key
                     result = self._analysis.snapshot()
@@ -461,10 +499,6 @@ class VideoPlayerFrame(ctk.CTkFrame):
         if state == self.state and detail == self._last_status:
             return
         self.state, self._last_status = state, detail
-        captions = {
-            "disconnected": "Отключено", "connecting": "Подключение",
-            "streaming": "Подключено", "error": "Нет связи", "reconnecting": "Повтор",
-        }
         colors = {
             "streaming": ("#307645", "#93CDA4"),
             "error": ("#A93434", "#E59797"),
@@ -472,7 +506,7 @@ class VideoPlayerFrame(ctk.CTkFrame):
             "reconnecting": ("#805D18", "#D4B477"),
         }
         self.status_label.configure(
-            text=f"● {captions.get(state, state)}", text_color=colors.get(state, _MUTED_COLOR)
+            text="●", text_color=colors.get(state, _MUTED_COLOR)
         )
         short_detail = detail if len(detail) <= 76 else detail[:73] + "…"
         self.source_label.configure(text=short_detail)

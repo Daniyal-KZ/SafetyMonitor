@@ -132,13 +132,10 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(root.store.settings['model_path'], 'best.pt')
                 legacy_model = next(label for label, path in app_settings.model_paths.items() if path == 'best.pt')
                 app_settings.model_menu.set(legacy_model)
-                app_settings.columns_menu.set('3')
+                self.assertFalse(hasattr(app_settings, 'layout_menu'))
                 app_settings.submit()
                 pump(lambda: not getattr(root.screen, '_busy', False))
-                self.assertEqual(root.store.settings['view_columns'], 3)
-                root.screen._set_columns('2')
-                pump(lambda: not getattr(root.screen, '_busy', False))
-                self.assertEqual(root.store.settings['view_columns'], 2)
+                self.assertEqual(root.screen._page_size, 1)
 
                 # Selection changes all existing tiles only after the DB save.
                 # Analysis is disabled on this camera; no test checkpoint is loaded.
@@ -312,11 +309,10 @@ class DesktopTests(unittest.TestCase):
                 preferences = root.screen._dialogs[-1]
                 self.assertFalse(hasattr(preferences, 'model_menu'))
                 preferences.theme_menu.set('Тёмная')
-                preferences.columns_menu.set('1')
+                self.assertFalse(hasattr(preferences, 'layout_menu'))
                 preferences.submit()
                 pump(lambda: not getattr(root.screen, '_busy', False))
                 self.assertEqual(root.store.settings['theme'], 'Dark')
-                self.assertEqual(root.store.settings['view_columns'], 1)
                 self.assertEqual(db.load_config(root.token)[0]['settings']['theme'], 'Dark')
                 self.assertFalse(any(isinstance(w, tk.Toplevel) for w in root.winfo_children()))
                 root.logout()

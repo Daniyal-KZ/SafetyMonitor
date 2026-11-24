@@ -209,6 +209,20 @@ class AccessDesktopTests(unittest.TestCase):
             root.logout()
             self.login('daniyal')
             self.assertEqual([item.id for item in root.store.workspaces], [zone.id])
+            root.show_section('Камеры')
+            root.screen._select_camera(camera.id)
+            self.assertEqual(root.screen.properties_button.cget('state'), 'normal')
+            self.assertEqual(root.screen.add_button.cget('state'), 'disabled')
+            self.assertEqual(root.screen.modules_button.cget('state'), 'disabled')
+            root.screen.edit_camera()
+            properties = root.screen._dialogs[-1]
+            properties.description_entry.delete(0, 'end')
+            properties.description_entry.insert(0, 'Описание от инспектора')
+            properties.submit()
+            self.pump(lambda: not getattr(root.screen, '_busy', False))
+            persisted = DatabaseWorkspaceStore(db, external_admin).get_workspace(zone.id).cameras[0]
+            self.assertEqual(persisted.description, 'Описание от инспектора')
+            self.assertEqual(persisted.display_id, camera.display_id)
             root.show_section('Рабочие')
             roster = root._sections['Рабочие']
             self.pump(lambda: not roster._busy)
@@ -225,7 +239,7 @@ class AccessDesktopTests(unittest.TestCase):
             root.screen.application_settings()
             preferences = root.screen._dialogs[-1]
             preferences.theme_menu.set('Тёмная')
-            preferences.columns_menu.set('1')
+            self.assertFalse(hasattr(preferences, 'layout_menu'))
             preferences.submit()
             self.pump(lambda: not getattr(root.screen, '_busy', False))
             self.assertEqual(db.load_config(root.token)[0]['settings']['theme'], 'Dark')

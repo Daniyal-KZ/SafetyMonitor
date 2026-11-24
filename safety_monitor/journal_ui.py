@@ -11,6 +11,7 @@ from PIL import Image
 from .background import ViewJobs
 from .journal_export import export_journal
 from .violations import violation_label
+from .photo_viewer import PhotoViewer
 from .theme import BACKGROUND, BORDER, SURFACE, TEXT, MUTED, RED, font, button, entry, option_menu, tabview
 
 
@@ -38,20 +39,23 @@ class JournalFrame(ctk.CTkFrame):
         self._messages = {}
         self._closed = False
         self._snapshot = None
+        self._viewer = None
         self._selected = None
         self._placeholder = ctk.CTkImage(light_image=Image.new('RGB', (1, 1)), size=(1, 1))
         toolbar = ctk.CTkFrame(self, fg_color='transparent', corner_radius=0)
         toolbar.grid(row=0, column=0, sticky='ew', padx=12, pady=12)
         toolbar.grid_columnconfigure(0, weight=1)
-        self.search = entry(toolbar, placeholder_text='Поиск по объекту или камере', width=200)
+        self.search = entry(toolbar, placeholder_text='Объект, камера, имя или ID рабочего', width=200)
         self.search.grid(row=0, column=0, sticky='ew', padx=(0, 8))
         self.search.bind('<Return>', lambda e: self.refresh())
         self.search.bind('<KeyRelease>', self._queue_filter)
         self.state_filter = option_menu(toolbar, values=['Все', 'Новые', 'Просмотренные'], width=145,
                                         command=lambda _: self.refresh())
         self.state_filter.grid(row=0, column=1, padx=6)
-        button(toolbar, text='Обновить', command=self.refresh, width=100).grid(row=0, column=2, padx=6)
+        self.refresh_button = button(toolbar, text='Обновить', command=self.refresh, width=100)
+        self.refresh_button.grid(row=0, column=2, padx=6)
         toolbar_actions = ctk.CTkFrame(toolbar, fg_color='transparent', corner_radius=0)
+        self._toolbar_actions = toolbar_actions
         toolbar_actions.grid(row=1, column=0, columnspan=3, sticky='w', pady=(8, 0))
         self.csv_button = button(toolbar_actions, text='Экспорт CSV…', command=self.export_csv, width=130)
         self.csv_button.grid(row=0, column=0, padx=(0, 8))
@@ -60,20 +64,25 @@ class JournalFrame(ctk.CTkFrame):
         self.delete_button.grid(row=0, column=1)
         if not self.can_delete:
             self.delete_button.grid_remove()
+        self._compact_toolbar = None
+        toolbar.bind('<Configure>', self._layout_toolbar)
         self.tabs = tabview(self, command=self._inner_tab_changed)
         self.tabs.grid(row=1, column=0, sticky='nsew', padx=12)
         journal = self.tabs.add('Журнал')
         library = self.tabs.add('Библиотека кадров')
         journal.grid_columnconfigure(0, weight=1)
         journal.grid_rowconfigure(0, weight=1)
-        columns = ('time', 'workspace', 'camera', 'kind', 'count', 'state')
+        columns = ('time', 'workspace', 'camera', 'worker_id', 'worker', 'kind', 'count', 'state')
         self.table = ttk.Treeview(journal, columns=columns, show='headings', style='Camera.Treeview', selectmode='extended')
         self.table.grid(row=0, column=0, sticky='nsew')
         for key, title, width in [('time', 'Время', 170), ('workspace', 'Объект', 180),
-                                  ('camera', 'Камера', 150), ('kind', 'Вид нарушения', 190), ('count', 'Количество', 90),
+                                  ('camera', 'Камера', 150), ('worker_id', 'ID рабочего', 110),
+                                  ('worker', 'Рабочий', 190), ('kind', 'Вид нарушения', 190), ('count', 'Количество', 90),
                                   ('state', 'Статус', 160)]:
-            self.table.heading(key, text=title)
-            self.table.column(key, width=width, minwidth=70)
+            numeric = key in {'count', 'worker_id'}
+            self.table.heading(key, text=title, anchor='center' if numeric else 'w')
+            self.table.column(key, width=width, minwidth=90 if numeric else 130,
+                              anchor='center' if numeric else 'w')
         scroll = ctk.CTkScrollbar(journal, command=self.table.yview)
         scroll.grid(row=0, column=1, sticky='ns')
         self.table.configure(yscrollcommand=scroll.set)
@@ -93,8 +102,12 @@ class JournalFrame(ctk.CTkFrame):
         self.preview_area.grid_rowconfigure(0, weight=1)
         self.preview = ctk.CTkLabel(self.preview_area, text='Кадр не выбран', text_color=MUTED, font=font(12))
         self.preview.grid(row=0, column=0)
+        self.preview.bind('<Double-Button-1>', self.open_photo)
         self._preview_image = None
         self._preview_size = None
+        self.open_photo_button = button(library, text='Открыть фото', command=self.open_photo,
+                                        width=130, state='disabled')
+        self.open_photo_button.grid(row=3, column=0, sticky='e', padx=10, pady=(0, 8))
         self.preview_area.bind('<Configure>', self._queue_preview)
         actions = ctk.CTkFrame(library, fg_color='transparent', corner_radius=0)
         actions.grid(row=2, column=0, sticky='ew', padx=10, pady=10)
@@ -107,6 +120,8 @@ class JournalFrame(ctk.CTkFrame):
         self.review_button.grid(row=1, column=1, padx=6)
         self.export_button = button(actions, text='Сохранить кадр…', command=self.export, width=150, state='disabled')
         self.export_button.grid(row=1, column=2)
+        self._compact_actions = None
+        actions.bind('<Configure>', self._layout_actions)
         footer = ctk.CTkFrame(self, fg_color='transparent', corner_radius=0)
         footer.grid(row=2, column=0, sticky='ew', padx=12, pady=10)
         footer.grid_columnconfigure(0, weight=1)
@@ -119,6 +134,27 @@ class JournalFrame(ctk.CTkFrame):
         self.next_button = button(footer, text='Далее', width=85, command=self.next_page, state='disabled')
         self.next_button.grid(row=0, column=2)
         self.refresh()
+
+    def _layout_toolbar(self, event):
+        compact = event.width / self._get_widget_scaling() < 540
+        if compact == self._compact_toolbar:
+            return
+        self._compact_toolbar = compact
+        self.search.grid_configure(columnspan=3 if compact else 1, pady=(0, 8) if compact else 0)
+        self.state_filter.grid_configure(row=1 if compact else 0, column=0 if compact else 1, sticky='w')
+        self.refresh_button.grid_configure(row=1 if compact else 0, column=1 if compact else 2, sticky='w')
+        self._toolbar_actions.grid_configure(row=2 if compact else 1)
+
+    def _layout_actions(self, event):
+        compact = event.width / self._get_widget_scaling() < 560
+        if compact == self._compact_actions:
+            return
+        self._compact_actions = compact
+        for index, control in enumerate((self.save_note_button, self.review_button, self.export_button)):
+            control.grid_configure(row=index + 1 if compact else 1, column=0 if compact else index,
+                                   columnspan=3 if compact else 1, sticky='ew' if compact else 'w',
+                                   padx=0 if compact else (6 if index == 1 else 0),
+                                   pady=(0, 6) if compact else 0)
 
     @property
     def _busy(self):
@@ -226,6 +262,8 @@ class JournalFrame(ctk.CTkFrame):
         for row in rows:
             timestamp = row['occurred_at'].astimezone().strftime('%d.%m.%Y %H:%M:%S')
             self.table.insert('', 'end', iid=str(row['id']), values=(timestamp, row['workspace_name'], row['camera_name'],
+                                                                   row.get('worker_id') or '—',
+                                                                   row.get('worker_name') or 'Не определён',
                                                                    violation_label(row['kind']), row['object_count'],
                                                                    'Просмотрено' if row['reviewed_at'] else 'Новое'))
         remaining = [item for item in old_selection if int(item) in self._rows]
@@ -247,6 +285,7 @@ class JournalFrame(ctk.CTkFrame):
             self._note_drafts.pop(self._selected, None)
 
     def _clear_selection(self, remember=True):
+        self._close_photo()
         if remember:
             self._remember_note()
         self._selection_version += 1
@@ -268,6 +307,7 @@ class JournalFrame(ctk.CTkFrame):
         self.save_note_button.configure(state='normal' if row is not None and not writing else 'disabled')
         self.review_button.configure(state='normal' if row is not None and not row['reviewed_at'] and not writing else 'disabled')
         self.export_button.configure(state='normal' if self._snapshot is not None and not exporting else 'disabled')
+        self.open_photo_button.configure(state='normal' if self._snapshot is not None else 'disabled')
         self.csv_button.configure(state='disabled' if exporting else 'normal')
         self.page_label.configure(text=f'Страница {len(self._pages)} · Записей: {len(self._rows)} · Время компьютера')
 
@@ -283,7 +323,10 @@ class JournalFrame(ctk.CTkFrame):
         self._selected = event_id
         row = self._rows[event_id]
         reviewer = f" · Проверил: {row['reviewer']}" if row['reviewed_at'] else ' · Новое событие'
+        worker = (f"{row['worker_id']} · {row['worker_name']}" if row.get('worker_id') is not None
+                  else 'Не определён')
         self.metadata.configure(text=f"#{event_id} · {row['workspace_name']} / {row['camera_name']}\n"
+                                     f"Рабочий: {worker}\n"
                                      f"Вид нарушения: {violation_label(row['kind'])} · Количество: {row['object_count']}" + reviewer)
         self.note.insert(0, self._note_drafts.get(event_id, row['note']))
         self._update_controls()
@@ -342,6 +385,19 @@ class JournalFrame(ctk.CTkFrame):
         if self._preview_after is not None:
             self.after_cancel(self._preview_after)
         self._preview_after = self.after(60, self.render_preview)
+
+    def open_photo(self, _event=None):
+        if self._snapshot is None or self._closed:
+            return
+        if self._viewer is not None and self._viewer.winfo_exists():
+            self._viewer.lift()
+            return
+        self._viewer = PhotoViewer(self, self._snapshot, f'Кадр события #{self._selected}')
+
+    def _close_photo(self):
+        if self._viewer is not None and self._viewer.winfo_exists():
+            self._viewer.destroy()
+        self._viewer = None
 
     def render_preview(self):
         if self._preview_after is not None:
@@ -478,6 +534,7 @@ class JournalFrame(ctk.CTkFrame):
             self._load_page(self._pages[:-1], self._filters)
 
     def destroy(self):
+        self._close_photo()
         self._closed = True
         for pending in (self._filter_after, self._preview_after):
             if pending is not None:

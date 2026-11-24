@@ -10,7 +10,8 @@ import customtkinter as ctk
 from .dialogs import ApplicationSettingsDialog, CameraDialog, CameraSettingsDialog
 from .account_ui import AsyncMixin
 from .models import Camera, MODULE_LABELS, Workspace, WorkspaceStore, source_label
-from .theme import BACKGROUND, BLUE, BORDER, MUTED, SURFACE, TEXT, font, button, tabview
+from .camera_layout import page_capacity, tile_rectangles
+from .theme import BACKGROUND, BLUE, BORDER, MUTED, SURFACE, TEXT, font, button, option_menu, tabview
 from .video import VideoPlayerFrame
 from .workspaces import WorkspaceManager
 
@@ -22,6 +23,7 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         super().__init__(master, fg_color=BACKGROUND, corner_radius=0)
         self.store = store
         self.can_manage = store.can_manage
+        self.can_edit_cameras = getattr(store, 'can_edit_cameras', store.can_manage)
         self.workspace: Workspace | None = None
         self.selected_camera_id: str | None = None
         self.tiles: dict[str, VideoPlayerFrame] = {}
@@ -31,7 +33,8 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self._page = 0
         self._closed = False
         self._table_refreshing = False
-        self._layout_columns = 2
+        self._current_page_size = 9
+        self._focused_camera_id = None
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
         self._build_toolbar()
@@ -44,13 +47,18 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(1, weight=1)
         heading = ctk.CTkFrame(self.content, fg_color="transparent", corner_radius=0)
-        heading.grid(row=0, column=0, sticky="ew", pady=(2, 4))
+        heading.grid(row=0, column=0, sticky="ew", pady=(4, 8))
         heading.grid_columnconfigure(0, weight=1)
         self.workspace_label = ctk.CTkLabel(heading, text="Рабочая зона не выбрана", text_color=TEXT,
-                                           font=font(16, "bold"), anchor="w")
+                                           font=font(20, "bold"), anchor="w")
         self.workspace_label.grid(row=0, column=0, sticky="ew", padx=4)
         self.count_label = ctk.CTkLabel(heading, text="", text_color=MUTED, font=font(12))
         self.count_label.grid(row=0, column=1, padx=4)
+        self.section_menu = option_menu(heading, values=['Наблюдение', 'Камеры'],
+                                         command=self.winfo_toplevel().show_section)
+        self.section_menu.set('Наблюдение')
+        self.section_menu.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        self.section_menu.grid_remove()
 
         self.tabs = tabview(self.content)
         self.tabs.grid(row=1, column=0, sticky="nsew")
@@ -58,9 +66,13 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
             tab = self.tabs.add(name)
             tab.grid_columnconfigure(0, weight=1)
             tab.grid_rowconfigure(0, weight=1)
-        self.wall = ctk.CTkScrollableFrame(self.tabs.tab("Наблюдение"), fg_color=BACKGROUND,
-                                          corner_radius=0, border_width=0)
+        observation = self.tabs.tab('Наблюдение')
+        observation.grid_rowconfigure(0, weight=1)
+        self.wall = ctk.CTkFrame(observation, fg_color=('#E3E7EC', '#191D23'),
+                                 corner_radius=0, border_width=0, width=1, height=1)
         self.wall.grid(row=0, column=0, sticky="nsew")
+        self.wall.grid_propagate(False)
+        self.wall.bind('<Configure>', self._place_tiles)
         self.empty_frame = ctk.CTkFrame(self.wall, fg_color="transparent", corner_radius=0)
         self.empty_frame.grid_columnconfigure(0, weight=1)
         self.empty_label = ctk.CTkLabel(self.empty_frame, text="Создайте или откройте рабочую зону.",
@@ -85,11 +97,11 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         status = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=0, border_width=1, border_color=BORDER)
         status.grid(row=2, column=0, columnspan=2, sticky="ew")
         status.grid_columnconfigure(0, weight=1)
-        self.status_label = ctk.CTkLabel(status, text="Готово", height=24, text_color=MUTED,
+        self.status_label = ctk.CTkLabel(status, text="Готово", height=28, text_color=MUTED,
                                         font=font(11), anchor="w")
         self.status_label.grid(row=0, column=0, sticky="ew", padx=10)
         self.journal_label = ctk.CTkLabel(status, text="Журнал: запись включена", text_color=MUTED,
-                                         font=font(11), height=24)
+                                         font=font(11), height=28)
         self.journal_label.grid(row=0, column=1, padx=10)
         self.content.bind("<Configure>", self._on_resize)
         self.apply_settings()
@@ -106,25 +118,40 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
 
     def _build_toolbar(self) -> None:
         toolbar = ctk.CTkFrame(self, fg_color=BACKGROUND, corner_radius=0)
-        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
-        toolbar.grid_columnconfigure(5, weight=1)
-        self.add_button = self._button(toolbar, "Добавить камеру…", self.add_camera, width=150)
+        self.toolbar = toolbar
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=12)
+        self._toolbar_layout = None
+        primary, playback, view = (ctk.CTkFrame(toolbar, fg_color="transparent", corner_radius=0)
+                                   for _ in range(3))
+        self._toolbar_groups = (primary, playback, view)
+        self.add_button = self._button(primary, "Добавить камеру…", self.add_camera, width=154)
         self.add_button.grid(row=0, column=0, padx=(0, 6))
-        self.properties_button = self._button(toolbar, "Свойства…", self.edit_camera, width=100)
+        self.properties_button = self._button(primary, "Свойства…", self.edit_camera, width=100)
         self.properties_button.grid(row=0, column=1, padx=(0, 6))
-        self.modules_button = self._button(toolbar, "Модули СИЗ…", self.camera_settings, width=125)
-        self.modules_button.grid(row=0, column=2, padx=(0, 16))
-        self.connect_button = self._button(toolbar, "Подключить", self.connect_cameras, width=110)
-        self.connect_button.grid(row=0, column=3, padx=(0, 6))
-        self.disconnect_button = self._button(toolbar, "Отключить", self.disconnect_cameras, width=110)
-        self.disconnect_button.grid(row=0, column=4)
-        self._button(toolbar, 'Журнал / кадры', self.winfo_toplevel().open_journal, width=130).grid(row=0, column=5, padx=8, sticky='w')
-        ctk.CTkLabel(toolbar, text="Колонки:", text_color=MUTED, font=font(12)).grid(row=0, column=6, padx=(12, 6))
-        self.columns_menu = ctk.CTkOptionMenu(toolbar, values=["1", "2", "3"], width=62, height=30,
-                                             corner_radius=3, fg_color=SURFACE, button_color=BORDER,
-                                             button_hover_color=BORDER, text_color=TEXT,
-                                             font=font(12), command=self._set_columns)
-        self.columns_menu.grid(row=0, column=7)
+        self.modules_button = self._button(primary, "Модули СИЗ…", self.camera_settings, width=125)
+        self.modules_button.grid(row=0, column=2)
+        self.connect_button = self._button(playback, "Подключить", self.connect_cameras, width=110)
+        self.connect_button.grid(row=0, column=0, padx=(0, 6))
+        self.disconnect_button = self._button(playback, "Отключить", self.disconnect_cameras, width=110)
+        self.disconnect_button.grid(row=0, column=1)
+        self._button(view, 'Журнал / кадры', self.winfo_toplevel().open_journal, width=138).grid(row=0, column=0)
+        toolbar.bind("<Configure>", self._layout_toolbar)
+        self._layout_toolbar()
+
+    def _layout_toolbar(self, _event=None) -> None:
+        width = self.toolbar.winfo_width() / self._get_widget_scaling()
+        layout = 1 if width >= 800 else 2 if width >= 665 else 3
+        if layout == self._toolbar_layout:
+            return
+        self._toolbar_layout = layout
+        for column in range(3):
+            self.toolbar.grid_columnconfigure(column, weight=0)
+        self.toolbar.grid_columnconfigure(2 if layout == 1 else 1, weight=1)
+        positions = ((0, 0), (0, 1), (0, 2)) if layout == 1 else (
+            ((0, 0), (0, 1), (1, 0)) if layout == 2 else ((0, 0), (1, 0), (2, 0)))
+        for group, (row, column) in zip(self._toolbar_groups, positions):
+            group.grid(row=row, column=column, sticky="w", padx=(0, 16) if column < 2 else 0,
+                       pady=(8 if row else 0, 0))
 
     def _build_camera_table(self) -> None:
         tab = self.tabs.tab("Камеры")
@@ -153,18 +180,24 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
             return None
         return next((camera for camera in self.workspace.cameras if camera.id == self.selected_camera_id), None)
 
+    @property
+    def _page_size(self):
+        count = len(self.workspace.cameras) if self.workspace else 0
+        return min(self.PAGE_SIZE, page_capacity(count, 'auto'))
+
     def select_workspace(self, workspace: Workspace, camera: Camera | None = None) -> None:
         changed = self.workspace is None or self.workspace.id != workspace.id
         self.workspace = workspace
         self.selected_camera_id = camera.id if camera else None
         self.workspace_label.configure(text=workspace.name)
         if changed:
-            self._page = 0
+            self._page = workspace.cameras.index(camera) // self._page_size if camera else 0
+            self._focused_camera_id = None
             self._render_wall()
         elif camera is not None:
             index = workspace.cameras.index(camera)
-            if index // self.PAGE_SIZE != self._page:
-                self._page = index // self.PAGE_SIZE
+            if index // self._page_size != self._page:
+                self._page = index // self._page_size
                 self._render_wall()
         for tile in self.tiles.values():
             tile.workspace_name = workspace.name
@@ -173,7 +206,7 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self._update_actions()
 
     def _show_empty(self) -> None:
-        self.empty_frame.grid(row=0, column=0, columnspan=max(1, self._layout_columns), sticky="ew")
+        self.empty_frame.place(relx=.5, rely=.5, anchor='center')
         if self.workspace is None:
             self.empty_label.configure(text="Рабочая зона не выбрана." if self.can_manage else
                                        "Нет назначенных рабочих зон.")
@@ -196,23 +229,35 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self._retired_tiles = [tile for tile in self._retired_tiles if not tile.wait_closed(timeout=0)]
 
     def _render_wall(self) -> None:
-        self.empty_frame.grid_remove()
+        self.empty_frame.place_forget()
         cameras = self.workspace.cameras if self.workspace else []
-        self._page = max(0, min(self._page, max(0, (len(cameras) - 1) // self.PAGE_SIZE)))
-        visible = cameras[self._page * self.PAGE_SIZE:(self._page + 1) * self.PAGE_SIZE]
+        size = self._page_size
+        if size != self._current_page_size:
+            anchor = next((index for index, camera in enumerate(cameras) if camera.id == self.selected_camera_id),
+                          self._page * self._current_page_size)
+            self._page = anchor // size
+            self._current_page_size = size
+        self._page = max(0, min(self._page, max(0, (len(cameras) - 1) // size)))
+        visible = cameras[self._page * size:(self._page + 1) * size]
         self._retire_tiles({camera.id for camera in visible})
+        if self._focused_camera_id not in self.tiles:
+            self._focused_camera_id = None
         for camera in visible:
             if camera.id in self.tiles:
+                self.tiles[camera.id].worker_ids = tuple(self.workspace.worker_ids)
+                self.tiles[camera.id].workspace_id = self.workspace.id
                 continue
             tile = VideoPlayerFrame(self.wall, reconnect_seconds=float(self.store.settings["reconnect_seconds"]),
                                     model_path=self.store.settings["model_path"],
                                     on_analysis=self.winfo_toplevel().recorder.submit,
                                     on_status=lambda state, detail, camera_id=camera.id:
                                     self._on_camera_status(camera_id, state, detail))
-            tile.configure(height=280, width=290)
+            tile.configure(height=240, width=320)
             tile.grid_propagate(False)
             self._bind_tile_selection(tile, camera.id)
             self.tiles[camera.id] = tile
+            tile.worker_ids = tuple(self.workspace.worker_ids)
+            tile.workspace_id = self.workspace.id
             tile.set_camera(camera, self.workspace.name, auto_connect=bool(self.store.settings["auto_connect"]))
         self._place_tiles()
         if not visible:
@@ -221,29 +266,63 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self._refresh_table()
         self._update_actions()
 
-    def _place_tiles(self) -> None:
-        for column in range(3):
-            self.wall.grid_columnconfigure(column, weight=1 if column < self._layout_columns else 0,
-                                            uniform="camera_wall" if column < self._layout_columns else "")
-        for index, tile in enumerate(self.tiles.values()):
-            tile.grid(row=index // self._layout_columns, column=index % self._layout_columns,
-                       sticky="nsew", padx=4, pady=4)
+    def _place_tiles(self, _event=None) -> None:
+        if not self.tiles:
+            return
+        scale = self._get_widget_scaling()
+        width, height = self.wall.winfo_width() / scale, self.wall.winfo_height() / scale
+        if width < 20 or height < 20:
+            return
+        focused = self._focused_camera_id
+        capacity = 1 if focused else self._page_size
+        compact = capacity == 9
+        chrome = VideoPlayerFrame.COMPACT_CHROME_HEIGHT if compact else VideoPlayerFrame.CHROME_HEIGHT
+        rectangles = tile_rectangles(width, height, capacity, chrome)
+        visible = [self.tiles[focused]] if focused in self.tiles else list(self.tiles.values())
+        for tile in self.tiles.values():
+            tile.place_forget()
+        for tile, (x, y, tile_width, tile_height) in zip(visible, rectangles):
+            tile.set_compact(compact)
+            tile.configure(width=tile_width, height=tile_height)
+            tile.place(x=x, y=y)
         self._highlight_selection()
+
+    def toggle_camera_focus(self, camera_id=None):
+        camera_id = camera_id or self.selected_camera_id
+        if camera_id not in self.tiles:
+            return
+        self._select_camera(camera_id)
+        self._focused_camera_id = None if self._focused_camera_id == camera_id else camera_id
+        self._place_tiles()
+        self._update_actions()
+        return 'break'
+
+    def exit_camera_focus(self, _event=None):
+        if self._focused_camera_id is not None:
+            self._focused_camera_id = None
+            self._place_tiles()
+            self._update_actions()
+        return 'break'
 
     def _bind_tile_selection(self, widget, camera_id: str) -> None:
         widget.bind("<Button-1>", lambda _event: self._select_camera(camera_id), add="+")
+        widget.bind('<Double-Button-1>', lambda _event: self.toggle_camera_focus(camera_id), add='+')
         for child in widget.winfo_children():
             self._bind_tile_selection(child, camera_id)
 
     def _on_resize(self, _event=None) -> None:
         width = self.content.winfo_width() / self._get_widget_scaling()
-        requested = int(self.store.settings["view_columns"])
-        columns = min(requested, max(1, int(width // 310)))
-        if columns != self._layout_columns:
-            self._layout_columns = columns
-            self._place_tiles()
-            if not self.tiles:
-                self.empty_frame.grid_configure(columnspan=columns)
+        # Keep every section reachable when zoom leaves little horizontal room.
+        names = list(self.tabs._tab_dict)
+        self.section_menu.configure(values=names)
+        self.section_menu.set(self.tabs.get())
+        if width < 650:
+            self.tabs._segmented_button.grid_remove()
+            self.section_menu.grid()
+        else:
+            self.section_menu.grid_remove()
+            self.tabs._segmented_button.grid()
+        self._place_tiles()
 
     def _on_camera_status(self, camera_id: str, state: str, detail: str) -> None:
         if self._closed:
@@ -279,11 +358,14 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
                 self._select_camera(camera_id)
 
     def _select_camera(self, camera_id: str) -> None:
+        if self._focused_camera_id and self._focused_camera_id != camera_id:
+            self._focused_camera_id = None
+            self._place_tiles()
         self.selected_camera_id = camera_id
         if self.workspace:
             index = next(index for index, camera in enumerate(self.workspace.cameras) if camera.id == camera_id)
-            if index // self.PAGE_SIZE != self._page:
-                self._page = index // self.PAGE_SIZE
+            if index // self._page_size != self._page:
+                self._page = index // self._page_size
                 self._render_wall()
             if self.camera_table.exists(camera_id):
                 self.camera_table.selection_set(camera_id)
@@ -299,8 +381,8 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
 
     def _update_actions(self) -> None:
         self.add_button.configure(state="normal" if self.workspace and self.can_manage else "disabled")
-        for button in (self.properties_button, self.modules_button):
-            button.configure(state="normal" if self.selected_camera and self.can_manage else "disabled")
+        self.properties_button.configure(state='normal' if self.selected_camera and self.can_edit_cameras else 'disabled')
+        self.modules_button.configure(state='normal' if self.selected_camera and self.can_manage else 'disabled')
         for button in (self.connect_button, self.disconnect_button):
             button.configure(state="normal" if self.tiles else "disabled")
 
@@ -320,19 +402,33 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
 
     def _update_paging(self) -> None:
         count = len(self.workspace.cameras) if self.workspace else 0
-        pages = max(1, (count + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        pages = max(1, (count + self._page_size - 1) // self._page_size)
         self.page_label.configure(text=f"Страница {self._page + 1} из {pages}" if count else "")
         self.previous_button.configure(state="normal" if self._page > 0 else "disabled")
         self.next_button.configure(state="normal" if self._page + 1 < pages else "disabled")
 
     def change_page(self, offset: int) -> None:
         self.selected_camera_id = None
+        self._focused_camera_id = None
         if self.workspace is not None:
             self.workspace_manager.refresh(self.workspace.id)
         self._page += offset
         self._render_wall()
 
     def connect_cameras(self) -> None:
+        if self.workspace is None:
+            self.status_label.configure(text='Выберите рабочую зону.')
+            return
+        if self.tabs.get() == 'Камеры':
+            selection = self.camera_table.selection()
+            if selection:
+                self._select_camera(selection[0])
+        # A table row can outlive its camera player (paging or a refreshed
+        # workspace). An explicit connection must create the player as well.
+        if self.selected_camera_id is not None:
+            self._select_camera(self.selected_camera_id)
+        self._retire_tiles({key for key, tile in self.tiles.items() if not tile.closed})
+        self._render_wall()
         for tile in self.tiles.values():
             if self.selected_camera_id is None or tile.camera.id == self.selected_camera_id:
                 tile.connect()
@@ -396,7 +492,7 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         self._remember_dialog(CameraDialog(self, add))
 
     def edit_camera(self) -> None:
-        if not self.can_manage:
+        if not self.can_edit_cameras:
             return
         camera = self.selected_camera
         if camera is None:
@@ -472,19 +568,13 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
 
     def apply_settings(self) -> None:
         self.winfo_toplevel().apply_theme()
-        self.columns_menu.set(str(self.store.settings["view_columns"]))
         for tile in self.tiles.values():
             tile.model_path = self.store.settings["model_path"]
             tile._worker._retry_seconds = float(self.store.settings["reconnect_seconds"])
         if hasattr(self, "content"):
             self._on_resize()
-
-    def _set_columns(self, value: str) -> None:
-        def failed(error):
-            messagebox.showerror('Настройки', str(error), parent=self)
-            self.columns_menu.set(str(self.store.settings["view_columns"]))
-        self.run_store_task(lambda store: store.update_settings(view_columns=int(value)),
-                            lambda _: self._on_resize(), failed)
+        if hasattr(self, 'page_label'):
+            self._render_wall()
 
     def remove_camera(self) -> None:
         if not self.can_manage:
@@ -533,7 +623,8 @@ class MainDashboard(ctk.CTkFrame, AsyncMixin):
         for title, command in (("Подключить", self.connect_cameras), ("Отключить", self.disconnect_cameras),
                                ("Свойства…", self.edit_camera), ("Модули СИЗ…", self.camera_settings)):
             menu.add_command(label=title, command=command,
-                             state='normal' if self.can_manage or title in {'Подключить', 'Отключить'} else 'disabled')
+                             state='normal' if self.can_manage or title in {'Подключить', 'Отключить'}
+                             or (title == 'Свойства…' and self.can_edit_cameras) else 'disabled')
         menu.add_separator()
         menu.add_command(label="Удалить камеру", command=self.remove_camera,
                          state='normal' if self.can_manage else 'disabled')

@@ -1,8 +1,11 @@
 """Session-local incident timing and approximate cross-camera duplicate suppression."""
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 import cv2
 import numpy as np
+
+from .ppe import CONFIRM_SECONDS
 
 
 def appearance(frame, track):
@@ -36,6 +39,7 @@ class RuleState:
     # A delayed writer acknowledgement belongs to one absence episode only.
     # Fresh states also get fresh tokens when inference/tracking is reset.
     episode: object = field(default_factory=object, repr=False)
+    event_key: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass
@@ -47,10 +51,11 @@ class IncidentPerson:
     bindings: dict = field(default_factory=dict)
     rules: dict = field(default_factory=dict)
     cameras: set = field(default_factory=set)
+    worker_id: int | None = None
 
 
 class IncidentCoordinator:
-    def __init__(self, confirm_seconds=30.0, max_gap=3.0, retention=300.0):
+    def __init__(self, confirm_seconds=CONFIRM_SECONDS, max_gap=3.0, retention=300.0):
         self.confirm_seconds = confirm_seconds
         self.max_gap = max_gap
         self.retention = retention
@@ -62,16 +67,19 @@ class IncidentCoordinator:
                        if now-person.last_seen <= self.retention}
         self.claimed = set()
 
-    def observe(self, camera_id, token, workspace, track, missing, clear, frame, now):
+    def observe(self, camera_id, token, workspace, track, missing, clear, frame, now, *, worker_id=None):
         binding = (token, track.id)
         descriptor = appearance(frame, track)
         person = next((p for p in self.people.values()
                        if p.workspace == workspace and p.bindings.get(camera_id, (None,))[0] == binding
+                       and (worker_id is None or p.worker_id in (None, worker_id))
                        and p.id not in self.claimed), None)
         if person is None and descriptor is not None:
             candidates = []
             for candidate in self.people.values():
                 if candidate.id in self.claimed or candidate.workspace != workspace or candidate.descriptor is None:
+                    continue
+                if worker_id is not None and candidate.worker_id not in (None, worker_id):
                     continue
                 # Two simultaneously visible tracks on one camera cannot be the same person.
                 previous = candidate.bindings.get(camera_id)
@@ -91,6 +99,8 @@ class IncidentCoordinator:
         person.bindings[camera_id] = (binding, now)
         person.cameras.add(camera_id)
         person.last_seen = max(person.last_seen, now)
+        if worker_id is not None:
+            person.worker_id = worker_id
         if descriptor is not None and person.descriptor is None:
             person.descriptor = descriptor
         # Bound memory independently of event history in SQLite.
@@ -127,6 +137,7 @@ class IncidentCoordinator:
                     if now-state.clear_since >= 5 and not recovered_before:
                         state.logged = False
                         state.episode = object()
+                        state.event_key = uuid4().hex
                 else:
                     state.clear_since = state.last_clear = None
         return person, tuple(sorted(confirmed))

@@ -11,7 +11,8 @@ from safety_monitor.journal_export import export_journal
 class JournalExportTests(unittest.TestCase):
     def test_all_filtered_pages_are_exported_with_readable_kinds(self):
         row = dict(occurred_at=datetime.now(timezone.utc), workspace_name='Factory', camera_name='Camera',
-                   kind='no_vest', object_count=1, reviewed_at=None, reviewer=None, note='=1+1')
+                   kind='no_vest', object_count=1, reviewed_at=None, reviewer=None, note='=1+1',
+                   worker_id=1234, worker_name='=Worker Name')
         database = Mock()
         database.list_events.side_effect = [[dict(row, id=i) for i in range(101, 1, -1)], [dict(row, id=1)]]
         with tempfile.TemporaryDirectory() as directory:
@@ -22,6 +23,8 @@ class JournalExportTests(unittest.TestCase):
             self.assertEqual(len(rows), 102)
             self.assertEqual(rows[0][4], 'Вид нарушения')
             self.assertEqual(rows[1][4], 'Отсутствие сигнального жилета')
+            self.assertEqual(rows[0][6:8], ['ID рабочего', 'Рабочий'])
+            self.assertEqual(rows[1][6:8], ['1234', "'=Worker Name"])
             self.assertEqual(rows[1][-1], "'=1+1")
             database.list_events.assert_any_call('token', 'Factory', 'new', 2)
 

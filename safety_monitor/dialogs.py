@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from tkinter import TclError, filedialog, ttk
 from typing import Callable
 
@@ -11,9 +12,12 @@ from .models import MODULE_LABELS, Camera, WorkspaceStore
 from .classes import RULE_CLASSES
 from .inference import LEGACY_MODEL_PATH, MODEL_CHOICES, resolve_model_path
 from .background import ViewJobs
+from .camera_devices import list_camera_devices
+from .icons import PpeIcon
+from .windows import center_window
 from .theme import (
     BACKGROUND, BLUE, BLUE_HOVER, BORDER, BUTTON, MUTED,
-    RED, SURFACE, SURFACE_ALT, TEXT, font,
+    RED, SURFACE, SURFACE_ALT, TEXT, UI_SCALE_VALUES, button, font, option_menu,
 )
 
 
@@ -23,22 +27,34 @@ class CreationDialog(ctk.CTkToplevel):
     def __init__(self, master: ctk.CTkBaseClass, title: str,
                  size: str = "520x300", submit_text: str = "Сохранить") -> None:
         super().__init__(master)
+        self.attributes('-alpha', 0)
         self._destroyed = False
         self._activate_id: str | None = None
         self.title(title)
-        self.geometry(size)
-        self.resizable(False, False)
+        width, height = map(int, size.split('x'))
+        window_scale = self._get_window_scaling()
+        zoom = ctk.ScalingTracker.get_widget_scaling(self) / window_scale
+        available_width = int(self.winfo_screenwidth() / window_scale) - 60
+        available_height = int(self.winfo_screenheight() / window_scale) - 100
+        width = min(round(width * zoom), available_width)
+        height = min(round(height * zoom), available_height)
+        self.geometry(f'{width}x{height}')
+        self.minsize(min(width, 480), min(height, 320))
+        self.resizable(True, True)
         self.configure(fg_color=BACKGROUND)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         self.transient(master.winfo_toplevel())
         self.protocol("WM_DELETE_WINDOW", self.destroy)
 
-        ctk.CTkLabel(self, text=title, text_color=TEXT, font=font(17, "bold"),
+        ctk.CTkLabel(self, text=title, text_color=TEXT, font=font(19, "bold"),
                      anchor="w").grid(row=0, column=0, padx=20, pady=(16, 12), sticky="ew")
         ctk.CTkFrame(self, height=1, corner_radius=0, fg_color=BORDER).grid(
             row=1, column=0, sticky="ew")
-        self.body = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        self.body = ctk.CTkScrollableFrame(self, width=1, height=1,
+                                          fg_color="transparent", corner_radius=0,
+                                          scrollbar_button_color=BORDER,
+                                          scrollbar_button_hover_color=MUTED)
         self.body.grid(row=2, column=0, padx=20, pady=(12, 0), sticky="nsew")
         self.body.grid_columnconfigure(1, weight=1)
 
@@ -52,19 +68,46 @@ class CreationDialog(ctk.CTkToplevel):
         footer.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(footer, text="Отмена", fg_color=BUTTON, hover_color=BORDER,
                       text_color=TEXT, border_color=BORDER, border_width=1,
-                      height=30, width=100, corner_radius=3, font=font(),
+                      height=34, width=100, corner_radius=5, font=font(),
                       command=self.destroy).grid(row=0, column=1, pady=12, padx=(8, 0))
         self.save_button = ctk.CTkButton(
             footer, text=submit_text, fg_color=BLUE, hover_color=BLUE_HOVER,
-            height=30, width=110, corner_radius=3, font=font(), command=self.submit)
+            text_color='#FFFFFF', height=34, width=110, corner_radius=5,
+            font=font(), command=self.submit)
         self.save_button.grid(row=0, column=2, pady=12, padx=(8, 20))
         self.bind("<Escape>", lambda _event: self.destroy())
         self.bind("<Return>", lambda _event: self.submit())
+        self.bind('<FocusIn>', self._reveal_focus, add='+')
         self._activate_id = self.after(50, self._activate)
+
+    def _reveal_focus(self, event):
+        """Keep keyboard navigation usable when a form needs scrolling."""
+        widget = event.widget
+        current = widget
+        while current is not None and current is not self.body:
+            current = getattr(current, 'master', None)
+        if current is not self.body:
+            return
+        canvas = self.body._parent_canvas
+        top = widget.winfo_rooty() - self.body.winfo_rooty()
+        bottom = top + widget.winfo_height()
+        visible_top = canvas.canvasy(0)
+        visible_height = canvas.winfo_height()
+        total = max(1, self.body.winfo_height())
+        if top < visible_top:
+            canvas.yview_moveto(max(0, top - 8) / total)
+        elif bottom > visible_top + visible_height:
+            canvas.yview_moveto((bottom - visible_height + 8) / total)
 
     def _activate(self) -> None:
         self._activate_id = None
         if self.winfo_exists():
+            if self._windows_set_titlebar_color_called:
+                self._activate_id = self.after(10, self._activate)
+                return
+            center_window(self, self.master)
+            self.attributes('-alpha', 1)
+            self.lift()
             self.grab_set()
             self.focus_set()
             first = getattr(self, "name_entry", None)
@@ -81,18 +124,48 @@ class CreationDialog(ctk.CTkToplevel):
             except TclError:
                 pass
             self._activate_id = None
+        # CTk schedules titlebar work after creation/resizing. Cancel callbacks
+        # owned by this window before Tk deletes their commands.
+        commands = set(self._tclCommands or ())
+        for timer in self.tk.call('after', 'info'):
+            try:
+                script = self.tk.call('after', 'info', timer)[0]
+                if self.tk.splitlist(script)[0] in commands:
+                    self.after_cancel(timer)
+            except TclError:
+                pass
         super().destroy()
+
+    def _revert_withdraw_after_windows_set_titlebar_color(self):
+        # A nested Tk update may have already entered this callback at close.
+        if getattr(self, '_destroyed', False):
+            return
+        try:
+            if self.winfo_exists():
+                super()._revert_withdraw_after_windows_set_titlebar_color()
+        except TclError:
+            if not getattr(self, '_destroyed', False):
+                raise
+
+    def focus_set(self):
+        # A newly opened CTk window can retain this modal as the previous
+        # focus owner and restore it after the modal has already closed.
+        if not getattr(self, '_destroyed', False) and self.winfo_exists():
+            return super().focus_set()
+
+    focus = focus_set
 
     def add_field(self, row: int, label: str, placeholder: str = "") -> ctk.CTkEntry:
         ctk.CTkLabel(self.body, text=label, font=font(), text_color=TEXT, anchor="w").grid(
             row=row, column=0, sticky="w", padx=(0, 16), pady=6)
-        entry = ctk.CTkEntry(self.body, placeholder_text=placeholder, height=30,
-                             corner_radius=3, border_width=1, fg_color=SURFACE,
+        entry = ctk.CTkEntry(self.body, placeholder_text=placeholder, height=34,
+                             corner_radius=5, border_width=1, fg_color=SURFACE,
                              border_color=BORDER, text_color=TEXT, font=font())
         entry.grid(row=row, column=1, sticky="ew", pady=6)
         return entry
 
     def show_error(self, error: Exception) -> None:
+        self.error_label.grid()
         self.error_label.configure(text=str(error))
 
     def save_changes(self, operation, on_saved):
@@ -246,7 +319,7 @@ class WorkspaceDialog(CreationDialog):
 
 
 class CameraDialog(CreationDialog):
-    SOURCE_KINDS = ("IP-камера (RTSP)", "USB-камера", "Видеофайл")
+    SOURCE_KINDS = ("IP-камера (RTSP)",)
 
     def __init__(self, master: ctk.CTkBaseClass,
                  on_submit: Callable[[str, str, int | str, str, bool], tuple],
@@ -255,6 +328,13 @@ class CameraDialog(CreationDialog):
                          "640x475", "Сохранить" if camera else "Добавить")
         self.on_submit = on_submit
         self.camera = camera
+        self._jobs = ViewJobs(self)
+        self._device_choices = {}
+        self._selected_device = None
+        self._legacy_device_index = camera.source if camera and isinstance(camera.source, int) else None
+        self._local_selected = self._legacy_device_index is not None
+        self._devices_state = 'idle'
+        self._devices_message = ''
         self.id_entry = self.add_field(0, "ID:")
         self.id_entry.insert(0, f'{camera.display_id:04d}' if camera and camera.display_id else '—')
         self.id_entry.configure(state='readonly')
@@ -274,23 +354,20 @@ class CameraDialog(CreationDialog):
                                         font=font(), anchor="w")
         self.source_label.grid(row=4, column=0, sticky="w", padx=(0, 16), pady=6)
         source_row = ctk.CTkFrame(self.body, fg_color="transparent", corner_radius=0)
+        self._source_row = source_row
         source_row.grid(row=4, column=1, sticky="ew", pady=6)
         source_row.grid_columnconfigure(0, weight=1)
         self.source_entry = ctk.CTkEntry(
             source_row, height=30, corner_radius=3, font=font(), border_width=1,
             border_color=BORDER, fg_color=SURFACE, text_color=TEXT)
         self.source_entry.grid(row=0, column=0, sticky="ew")
-        self.browse_button = ctk.CTkButton(
-            source_row, text="…", width=34, height=30, corner_radius=3,
-            fg_color=BUTTON, hover_color=BORDER, text_color=TEXT,
-            border_color=BORDER, border_width=1, font=font(), command=self._browse)
-        self.browse_button.grid(row=0, column=1, padx=(6, 0))
 
         self.hint_label = ctk.CTkLabel(self.body, text="", font=font(12), text_color=MUTED,
                                       wraplength=430, justify="left", anchor="w")
         self.hint_label.grid(row=5, column=1, sticky="ew", pady=(0, 8))
-        ctk.CTkLabel(self.body, text="Транспорт RTSP:", font=font(), text_color=TEXT,
-                     anchor="w").grid(row=6, column=0, sticky="w", padx=(0, 16), pady=6)
+        self.transport_label = ctk.CTkLabel(self.body, text="Транспорт RTSP:", font=font(),
+                                            text_color=TEXT, anchor="w")
+        self.transport_label.grid(row=6, column=0, sticky="w", padx=(0, 16), pady=6)
         self.transport_menu = ctk.CTkOptionMenu(
             self.body, values=["TCP", "UDP"], height=30, corner_radius=3,
             fg_color=BUTTON, button_color=BORDER, button_hover_color=BLUE,
@@ -308,36 +385,109 @@ class CameraDialog(CreationDialog):
         if camera:
             self.name_entry.insert(0, camera.name)
             self.description_entry.insert(0, camera.description)
-            kind = (self.SOURCE_KINDS[1] if isinstance(camera.source, int) else
+            kind = ('Поиск камеры…' if isinstance(camera.source, int) else
                     self.SOURCE_KINDS[0] if str(camera.source).lower().startswith(("rtsp://", "rtsps://"))
-                    else self.SOURCE_KINDS[2])
+                    else 'Выберите камеру')
             self.source_menu.set(kind)
             self.transport_menu.set(camera.transport.upper())
             self._change_source(kind)
             self.source_entry.insert(0, str(camera.source))
         else:
             self._change_source(self.SOURCE_KINDS[0])
+        self._refresh_devices()
 
     def _change_source(self, kind: str) -> None:
         self.source_entry.delete(0, "end")
-        rtsp = kind == self.SOURCE_KINDS[0]
-        usb = kind == self.SOURCE_KINDS[1]
-        self.source_label.configure(text="Адрес RTSP:" if rtsp else "Индекс устройства:" if usb else "Видеофайл:")
-        self.source_entry.configure(placeholder_text="rtsp://…" if rtsp else "0" if usb else "Выберите файл")
-        self.browse_button.configure(state="normal" if kind == self.SOURCE_KINDS[2] else "disabled")
-        self.transport_menu.configure(state="normal" if rtsp else "disabled")
-        self.hint_label.configure(text=(
-            "rtsp://пользователь:пароль@адрес:554/путь" if rtsp else
-            "Индекс: 0, 1, 2…" if usb else "MP4, AVI, MOV, MKV"))
+        self._local_selected = kind not in self.SOURCE_KINDS
+        self._selected_device = self._device_choices.get(kind) if self._local_selected else None
+        if not self._local_selected:
+            self._legacy_device_index = None
+        if self._selected_device is not None:
+            self._devices_message = ''
+            if not self.name_entry.get().strip():
+                self.name_entry.insert(0, self._selected_device.name)
+        self._show_source_controls()
 
-    def _browse(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self, title="Выберите видеозапись",
-            filetypes=[("Видеофайлы", "*.mp4 *.avi *.mov *.mkv *.webm *.m4v"),
-                       ("Все файлы", "*.*")])
-        if path:
-            self.source_entry.delete(0, "end")
-            self.source_entry.insert(0, path)
+    def _show_source_controls(self):
+        kind = self.source_menu.get()
+        rtsp = kind == self.SOURCE_KINDS[0]
+        local = self._local_selected
+        self.source_entry.configure(placeholder_text="rtsp://…")
+        if local:
+            self.source_label.grid_remove()
+            self._source_row.grid_remove()
+        else:
+            self.source_label.grid()
+            self._source_row.grid()
+        self.transport_menu.configure(state="normal" if rtsp else "disabled")
+        if local:
+            self._update_device_controls()
+        else:
+            self.hint_label.grid()
+            self.hint_label.configure(text='rtsp://пользователь:пароль@адрес:554/путь')
+            if not getattr(self, '_saving', False):
+                self.save_button.configure(state='normal')
+
+    def _refresh_devices(self):
+        if self._jobs.running('devices') or self._destroyed:
+            return
+        self._devices_state = 'loading'
+        self._devices_message = 'Поиск камер…'
+        self._update_device_controls()
+        self._jobs.submit('devices', list_camera_devices, self._devices_loaded, self._devices_failed)
+
+    def _devices_loaded(self, devices):
+        previous = self._selected_device
+        names = Counter(device.name for device in devices)
+        choices = {}
+        for device in devices:
+            label = device.name if names[device.name] == 1 else f'{device.name} · {device.index + 1}'
+            while label in choices or label in self.SOURCE_KINDS:
+                label += f' · {device.index + 1}'
+            choices[label] = device
+        self._device_choices = choices
+        selected = None
+        if self._local_selected and previous is not None:
+            selected = next((device for device in devices
+                             if (device.path == previous.path if previous.path else
+                                 (device.index, device.name) == (previous.index, previous.name))), None)
+        elif self._local_selected and self._legacy_device_index is not None:
+            selected = next((device for device in devices if device.index == self._legacy_device_index), None)
+        missing = selected is None and (previous is not None or self._legacy_device_index is not None)
+        self._legacy_device_index = None
+        self._selected_device = selected
+        self._devices_state = 'ready'
+        self._devices_message = ('Камеры не найдены' if not devices else
+                                 'Выбранная камера недоступна' if missing else '')
+        self.source_menu.configure(values=[self.SOURCE_KINDS[0], *choices])
+        if self._local_selected:
+            self.source_menu.set(next((label for label, device in choices.items() if device is selected),
+                                      'Камера недоступна'))
+        self._update_device_controls()
+
+    def _devices_failed(self, message):
+        self._devices_state = 'error'
+        self._devices_message = str(message)
+        self._device_choices = {}
+        self._selected_device = None
+        self.source_menu.configure(values=list(self.SOURCE_KINDS))
+        if self._local_selected:
+            self.source_menu.set('Камера недоступна')
+        else:
+            self.error_label.configure(text=self._devices_message)
+        self._update_device_controls()
+
+    def _update_device_controls(self):
+        if not self._local_selected:
+            return
+        self.hint_label.configure(text=self._devices_message)
+        if self._devices_message:
+            self.hint_label.grid()
+        else:
+            self.hint_label.grid_remove()
+        if not getattr(self, '_saving', False):
+            self.save_button.configure(state='normal' if self._devices_state == 'ready'
+                                       and self._selected_device is not None else 'disabled')
 
     def submit(self) -> None:
         if getattr(self, '_saving', False):
@@ -348,15 +498,13 @@ class CameraDialog(CreationDialog):
                 raise ValueError("Укажите название камеры.")
             raw = self.source_entry.get().strip()
             kind = self.source_menu.get()
-            if kind == self.SOURCE_KINDS[1]:
-                if not raw.isdecimal():
-                    raise ValueError("Введите неотрицательный индекс USB-камеры.")
-                source: int | str = int(raw)
+            if kind not in self.SOURCE_KINDS:
+                if self._devices_state != 'ready' or self._selected_device is None:
+                    raise ValueError("Выберите камеру из списка.")
+                source: int | str = self._selected_device.index
             else:
                 if kind == self.SOURCE_KINDS[0] and not raw.lower().startswith(("rtsp://", "rtsps://")):
                     raise ValueError("Адрес IP-камеры должен начинаться с rtsp:// или rtsps://.")
-                if kind == self.SOURCE_KINDS[2] and raw.lower().startswith(("rtsp://", "rtsps://")):
-                    raise ValueError("Для сетевого адреса выберите тип «IP-камера (RTSP)».")
                 source = raw
             # Filesystem checks and persistence run in the store worker.
             self.save_changes(*self.on_submit(name, self.description_entry.get().strip(), source,
@@ -371,40 +519,60 @@ class CameraSettingsDialog(CreationDialog):
 
     def __init__(self, master: ctk.CTkBaseClass, camera: Camera,
                  on_save: Callable[[dict[str, bool]], tuple], model_path: str = "best.pt") -> None:
-        super().__init__(master, f"Настройки камеры — {camera.name}", "570x475")
+        super().__init__(master, "Модули СИЗ", "620x700")
         self.camera = camera
         self.on_save = on_save
         self.module_vars: dict[str, ctk.BooleanVar] = {}
         self.body.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(self.body, text="МОДУЛИ КОНТРОЛЯ", font=font(11, "bold"),
-                     text_color=MUTED, anchor="w").grid(
+        ctk.CTkLabel(self.body, text=f"{camera.display_id:04d} · {camera.name}" if camera.display_id else camera.name,
+                     font=font(16, "bold"),
+                     text_color=TEXT, anchor="w").grid(
             row=0, column=0, columnspan=2, sticky="ew", pady=(2, 8))
-        group = ctk.CTkFrame(self.body, fg_color=SURFACE, corner_radius=3,
+        group = ctk.CTkFrame(self.body, fg_color=SURFACE, corner_radius=6,
                              border_color=BORDER, border_width=1)
         group.grid(row=1, column=0, columnspan=2, sticky="ew")
-        group.grid_columnconfigure(0, weight=1)
+        group.grid_columnconfigure(1, weight=1)
         legacy = resolve_model_path(model_path) == LEGACY_MODEL_PATH.resolve()
         supported = {"helmet"} if legacy else set(RULE_CLASSES)
         for index, (key, label) in enumerate(MODULE_LABELS.items()):
             self.module_vars[key] = ctk.BooleanVar(value=getattr(camera.rules, key))
-            self._settings_row(group, index * 2,
-                               label if key in supported else label + " (нет в модели)",
-                               self.module_vars[key], supported=key in supported)
+            available = key in supported
+            PpeIcon(group, key, supported=available).grid(
+                row=index * 2, column=0, padx=(14, 12), pady=10)
+            caption = ctk.CTkFrame(group, fg_color='transparent')
+            caption.grid(row=index * 2, column=1, sticky='ew', pady=10)
+            ctk.CTkLabel(caption, text=label, text_color=TEXT if available else MUTED,
+                         font=font(16), anchor='w').pack(fill='x')
+            if not available:
+                ctk.CTkLabel(caption, text='Нет в выбранной модели', text_color=MUTED,
+                             font=font(14), height=20, anchor='w').pack(fill='x')
+            control = self._switch(group, self.module_vars[key], available)
+            control.grid(row=index * 2, column=2, padx=(12, 16), pady=10)
             if index < len(MODULE_LABELS) - 1:
                 ctk.CTkFrame(group, height=1, corner_radius=0, fg_color=BORDER).grid(
-                    row=index * 2 + 1, column=0, columnspan=2, padx=12, sticky="ew")
+                    row=index * 2 + 1, column=0, columnspan=3, padx=14, sticky="ew")
+
+    @staticmethod
+    def _switch(master, variable, supported=True):
+        control = ctk.CTkSwitch(
+            master, text='', width=40, height=28, switch_width=36, switch_height=20,
+            variable=variable, state='normal' if supported else 'disabled',
+            fg_color=BORDER, progress_color=BLUE, button_color=('#FFFFFF', '#E8ECF2'),
+            button_hover_color=('#F1F3F5', '#FFFFFF'), border_color=BORDER, border_width=2)
+        # CTkSwitch is pointer-only by default; include it in keyboard navigation.
+        control._canvas.configure(takefocus=supported)
+        control._canvas.bind('<space>', lambda _event: control.toggle())
+        control._canvas.bind('<FocusIn>', lambda _event: control.configure(border_color=BLUE))
+        control._canvas.bind('<FocusOut>', lambda _event: control.configure(border_color=BORDER))
+        return control
 
     @staticmethod
     def _settings_row(group: ctk.CTkFrame, row: int, text: str,
                       variable: ctk.BooleanVar, supported: bool = True) -> None:
         ctk.CTkLabel(group, text=text, text_color=TEXT, font=font(), height=20, anchor="w").grid(
             row=row, column=0, sticky="ew", padx=14, pady=8)
-        ctk.CTkCheckBox(
-            group, text="", width=20, height=20, variable=variable,
-            state="normal" if supported else "disabled",
-            checkbox_width=18, checkbox_height=18, corner_radius=2, border_width=1,
-            border_color=BORDER, fg_color=BLUE, hover_color=BLUE_HOVER,
-        ).grid(row=row, column=1, padx=(10, 16), pady=8)
+        CameraSettingsDialog._switch(group, variable, supported).grid(
+            row=row, column=1, padx=(10, 16), pady=10)
 
     def submit(self) -> None:
         values = {key: bool(variable.get()) for key, variable in self.module_vars.items()}
@@ -412,55 +580,73 @@ class CameraSettingsDialog(CreationDialog):
 
 
 class ApplicationSettingsDialog(CreationDialog):
-    """Application preferences presented as a compact grouped settings table."""
+    """Readable preferences with labels directly above their controls."""
 
     THEME_VALUES = {"Светлая": "Light", "Тёмная": "Dark", "Системная": "System"}
 
     def __init__(self, master: ctk.CTkBaseClass, store: WorkspaceStore,
                  on_save: Callable[[], None]) -> None:
-        super().__init__(master, "Настройки приложения", "650x480" if store.can_manage else "610x350")
+        super().__init__(master, "Настройки приложения", "680x700" if store.can_manage else "680x510")
         self.store = store
         self.can_manage = store.can_manage
         self.on_save = on_save
-        group = ctk.CTkFrame(self.body, fg_color=SURFACE, corner_radius=3,
-                             border_width=1, border_color=BORDER)
-        group.grid(row=0, column=0, columnspan=2, sticky="ew")
-        group.grid_columnconfigure(0, weight=1)
-        self.theme_menu = self._option_row(group, 0, "Оформление", list(self.THEME_VALUES))
+        self.error_label.grid_remove()
+        group = self._section(0, 'Внешний вид')
+        self.theme_menu = self._option_field(group, 0, 0, "Тема", list(self.THEME_VALUES))
         reverse_themes = {value: label for label, value in self.THEME_VALUES.items()}
         self.theme_menu.set(reverse_themes.get(str(store.settings["theme"]), "Светлая"))
-        self.columns_menu = self._option_row(group, 2, "Камер в строке", ["1", "2", "3"])
-        self.columns_menu.set(str(store.settings["view_columns"]))
+        self.zoom_menu = self._option_field(group, 0, 1, 'Масштаб интерфейса',
+                                          [f'{value}%' for value in UI_SCALE_VALUES])
+        self.zoom_menu.set(f"{store.settings.get('ui_scale', 100)}%")
+        group = self._section(2, 'Наблюдение')
         self.auto_connect_var = ctk.BooleanVar(value=bool(store.settings["auto_connect"]))
-        CameraSettingsDialog._settings_row(group, 4, "Подключать камеры при открытии зоны",
-                                            self.auto_connect_var)
         retry_values = sorted({1, 3, 5, 10, 15, 30, 60, 120, 300, int(store.settings['reconnect_seconds'])})
-        self.reconnect_menu = self._option_row(group, 6, "Повтор подключения, секунд", [str(v) for v in retry_values])
+        self.reconnect_menu = self._option_field(group, 0, 0, "Повтор подключения, сек.", [str(v) for v in retry_values])
         self.reconnect_menu.set(str(store.settings['reconnect_seconds']))
-        for row in (1, 3, 5):
-            ctk.CTkFrame(group, height=1, corner_radius=0, fg_color=BORDER).grid(
-                row=row, column=0, columnspan=2, sticky="ew", padx=12)
+        self.auto_connect_checkbox = ctk.CTkCheckBox(
+            group, text='Подключать камеры при открытии зоны', variable=self.auto_connect_var,
+            font=font(15), text_color=TEXT, checkbox_width=22, checkbox_height=22,
+            corner_radius=3, border_width=2, border_color=MUTED, fg_color=BLUE,
+            hover_color=BLUE_HOVER, height=32)
+        self.auto_connect_checkbox.grid(row=2, column=0, columnspan=2, sticky='w', padx=16, pady=(0, 12))
+        checkbox_canvas = self.auto_connect_checkbox._canvas
+        checkbox_canvas.configure(takefocus=True)
+        checkbox_canvas.bind('<space>', lambda _event: self.auto_connect_checkbox.toggle())
+        checkbox_canvas.bind('<FocusIn>', lambda _event: self.auto_connect_checkbox.configure(border_color=BLUE))
+        checkbox_canvas.bind('<FocusOut>', lambda _event: self.auto_connect_checkbox.configure(border_color=MUTED))
         if not self.can_manage:
             return
+        group = self._section(4, 'Распознавание')
         self.model_paths = {label: path for path, label in MODEL_CHOICES.items()}
         current_path = str(store.settings["model_path"])
         if current_path not in self.model_paths.values():
             self.model_paths[f"RF-DETR: {resolve_model_path(current_path).name}"] = current_path
-        self.model_menu = self._option_row(group, 8, "Общая модель распознавания", list(self.model_paths))
-        self.model_menu.configure(width=255)
+        ctk.CTkLabel(group, text='Модель распознавания', font=font(15), text_color=TEXT, anchor='w').grid(
+            row=0, column=0, columnspan=2, padx=16, pady=(12, 6), sticky='ew')
+        self.model_menu = option_menu(group, values=list(self.model_paths), width=255, height=40,
+                                      font=font(16), dropdown_font=font(16))
+        self.model_menu.grid(row=1, column=0, columnspan=2, padx=16, pady=(0, 8), sticky='ew')
         self.model_menu.set(next(label for label, path in self.model_paths.items() if path == current_path))
         self.model_menu.configure(command=lambda _: self._show_model_path())
-        ctk.CTkButton(group, text="Выбрать файл RF-DETR…", command=self._choose_model,
-                      width=210, height=28, corner_radius=3).grid(
-            row=9, column=1, sticky="e", padx=14, pady=(0, 9))
+        button(group, text="Выбрать файл RF-DETR…", command=self._choose_model,
+               width=225, height=38, font=font(15)).grid(row=3, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 14))
         self.model_path_label = ctk.CTkLabel(
-            self.body, text="", font=font(11), text_color=MUTED,
+            group, text="", font=font(14), text_color=MUTED,
             anchor="w", justify="left", wraplength=590)
-        self.model_path_label.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.model_path_label.grid(row=2, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 10))
+        group.bind('<Configure>', lambda event: self.model_path_label.configure(
+            wraplength=max(100, int(event.width / group._get_widget_scaling()) - 28)), add='+')
         self._show_model_path()
-        for row in (7,):
-            ctk.CTkFrame(group, height=1, corner_radius=0, fg_color=BORDER).grid(
-                row=row, column=0, columnspan=2, sticky="ew", padx=12)
+
+    def _section(self, row, title):
+        ctk.CTkLabel(self.body, text=title, font=font(17, 'bold'), text_color=TEXT,
+                     anchor='w').grid(row=row, column=0, columnspan=2, sticky='ew',
+                                      pady=(18 if row else 0, 8))
+        group = ctk.CTkFrame(self.body, fg_color=SURFACE, corner_radius=4,
+                             border_width=1, border_color=BORDER)
+        group.grid(row=row + 1, column=0, columnspan=2, sticky='ew')
+        group.grid_columnconfigure((0, 1), weight=1, uniform='settings_fields')
+        return group
 
     def _show_model_path(self) -> None:
         path = resolve_model_path(self.model_paths[self.model_menu.get()])
@@ -487,16 +673,16 @@ class ApplicationSettingsDialog(CreationDialog):
             self._show_model_path()
 
     @staticmethod
-    def _option_row(group: ctk.CTkFrame, row: int, label: str,
-                    values: list[str]) -> ctk.CTkOptionMenu:
-        ctk.CTkLabel(group, text=label, font=font(), text_color=TEXT, anchor="w").grid(
-            row=row, column=0, sticky="ew", padx=14, pady=9)
-        menu = ctk.CTkOptionMenu(
-            group, values=values, width=145, height=28, corner_radius=3, font=font(),
-            dropdown_font=font(), fg_color=BUTTON, button_color=BORDER,
-            button_hover_color=BLUE, text_color=TEXT, dropdown_fg_color=SURFACE,
-            dropdown_text_color=TEXT)
-        menu.grid(row=row, column=1, sticky="e", padx=(10, 14), pady=9)
+    def _option_field(group: ctk.CTkFrame, row: int, column: int, label: str,
+                      values: list[str]):
+        field = ctk.CTkFrame(group, fg_color='transparent', corner_radius=0)
+        field.grid(row=row, column=column, sticky='ew', padx=(16, 8) if column == 0 else (8, 16), pady=12)
+        field.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(field, text=label, font=font(15), text_color=TEXT, anchor='w').grid(
+            row=0, column=0, sticky='ew', pady=(0, 6))
+        menu = option_menu(field, values=values, width=200, height=40,
+                           font=font(16), dropdown_font=font(16))
+        menu.grid(row=1, column=0, sticky='ew')
         return menu
 
     def submit(self) -> None:
@@ -510,7 +696,7 @@ class ApplicationSettingsDialog(CreationDialog):
                 self.show_error(ValueError("Рядом с весами RF-DETR нужна карта .labels.json."))
                 return
         settings = dict(theme=self.THEME_VALUES[self.theme_menu.get()],
-                        view_columns=int(self.columns_menu.get()),
+                        ui_scale=int(self.zoom_menu.get().removesuffix('%')),
                         auto_connect=bool(self.auto_connect_var.get()),
                         reconnect_seconds=int(self.reconnect_menu.get()))
         if self.can_manage and model_path != self.store.settings['model_path']:

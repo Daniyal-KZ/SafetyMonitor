@@ -13,13 +13,14 @@ from .events import EventRecorder
 from .journal_ui import JournalFrame
 from .personnel_ui import WorkersFrame, InspectorsFrame
 from .models import DEFAULT_SETTINGS
-from .theme import BACKGROUND, BORDER, MUTED, SURFACE, TEXT
+from .theme import BACKGROUND, BORDER, HEADER, MUTED, SELECTION, SURFACE, TEXT, UI_SCALE_VALUES
 
 
 class App(ctk.CTk):
     def __init__(self, database: Database | None = None) -> None:
         ctk.set_appearance_mode('Light')
         ctk.set_default_color_theme('blue')
+        ctk.set_widget_scaling(1)
         super().__init__()
         self.database = database if database is not None else Database()
         self.store = None
@@ -45,10 +46,19 @@ class App(ctk.CTk):
         self.style = ttk.Style(self)
         self.style.theme_use('clam')
         self.apply_theme()
+        self.bind_all('<Map>', self._native_widget_mapped, add='+')
+        self.bind_all('<Destroy>', self._native_widget_destroyed, add='+')
         self.show_login()
         self.bind('<Control-n>', lambda _event: self.screen.workspace_manager.create_workspace()
                   if self.screen is not None and self.store.can_manage else None)
         self.bind('<Control-o>', lambda _event: self.screen.workspace_manager.open_workspace() if self.screen else None)
+        self.bind('<Escape>', lambda _event: self.screen.exit_camera_focus() if self.screen else None)
+        for key in ('<Control-plus>', '<Control-equal>', '<Alt-Shift-plus>', '<Alt-Shift-equal>'):
+            self.bind(key, lambda _event: self.change_ui_scale(1))
+        for key in ('<Control-minus>', '<Alt-Shift-minus>', '<Alt-Shift-underscore>'):
+            self.bind(key, lambda _event: self.change_ui_scale(-1))
+        for key in ('<Control-0>', '<Alt-Shift-0>', '<Alt-Shift-parenright>'):
+            self.bind(key, lambda _event: self.change_ui_scale(0))
 
     def show_login(self):
         self.configure(menu=tk.Menu(self))
@@ -59,6 +69,7 @@ class App(ctk.CTk):
         self.token, self.store = session
         self._access_suspended = False
         self.login_frame.destroy()
+        self.apply_theme()
         user = self.database.user(self.token)
         role = 'Администратор' if user.is_admin else 'Инспектор'
         self.title(f'Safety Monitor — {user.display_name} · {role}')
@@ -154,6 +165,7 @@ class App(ctk.CTk):
 
     def _section_changed(self):
         name = self.screen.tabs.get()
+        self.screen.section_menu.set(name)
         sections = {'Журнал': JournalFrame, 'Рабочие': WorkersFrame, 'Инспекторы': InspectorsFrame}
         if name in sections and name not in self._sections:
             options = {'on_changed': self.refresh_access} if name != 'Журнал' else {}
@@ -197,21 +209,98 @@ class App(ctk.CTk):
     def logout(self):
         self._end_session()
         self.store = None
+        self.apply_theme()
         self.title('Safety Monitor — вход')
         self.show_login()
 
     def apply_theme(self):
-        ctk.set_appearance_mode((self.store.settings if self.store is not None else DEFAULT_SETTINGS)['theme'])
+        settings = self.store.settings if self.store is not None else DEFAULT_SETTINGS
+        self._ui_scale = settings.get('ui_scale', 100)
+        ctk.set_appearance_mode(settings['theme'])
+        ctk.set_widget_scaling(self._ui_scale / 100)
+        self._sync_native_widgets()
+        if hasattr(self, '_scale_var'):
+            self._scale_var.set(self._ui_scale)
+
+    def _set_scaling(self, new_widget_scaling, new_window_scaling):
+        super()._set_scaling(new_widget_scaling, new_window_scaling)
+        if hasattr(self, 'style'):
+            self._sync_native_widgets()
+
+    def _set_appearance_mode(self, mode_string):
+        super()._set_appearance_mode(mode_string)
+        if hasattr(self, 'style'):
+            self._sync_native_widgets()
+
+    def _native_widget_mapped(self, event):
+        if isinstance(event.widget, ttk.Treeview):
+            self._scale_table(event.widget)
+
+    def _native_widget_destroyed(self, event):
+        # CTk 5.2 DropdownMenu.destroy omits scaling callback removal. Without
+        # this, zoom/DPI changes can call a menu destroyed with a previous view.
+        widget = event.widget
+        if isinstance(widget, tk.Menu) and hasattr(widget, '_set_scaling'):
+            ctk.ScalingTracker.remove_widget(widget._set_scaling, widget)
+
+    def _scale_table(self, table):
+        """Native Tk tables need the same physical scale as CTk controls."""
+        scale = self._get_window_scaling() * getattr(self, '_ui_scale', 100) / 100
+        previous = getattr(table, '_ui_column_scale', 1.0)
+        if abs(scale - previous) < .001:
+            return
+        for column in ('#0', *table['columns']):
+            options = table.column(column)
+            table.column(column, width=max(1, round(options['width'] * scale / previous)),
+                         minwidth=max(1, round(options['minwidth'] * scale / previous)))
+        table._ui_column_scale = scale
+
+    def _sync_native_widgets(self):
         index = 1 if ctk.get_appearance_mode() == 'Dark' else 0
+        scale = self._get_window_scaling() * getattr(self, '_ui_scale', 100) / 100
+        text_size = -round(14 * scale)  # pixels, like CTkFont; avoid double DPI scaling
         for name in ('Navigation.Treeview', 'Camera.Treeview'):
             self.style.configure(name, background=SURFACE[index], fieldbackground=SURFACE[index],
                                  foreground=TEXT[index], bordercolor=BORDER[index],
-                                 lightcolor=BORDER[index], darkcolor=BORDER[index], rowheight=28,
-                                 font=('Segoe UI', 10), borderwidth=0)
-            self.style.map(name, background=[('selected', '#D5E4F4' if index == 0 else '#354C66')],
+                                 lightcolor=BORDER[index], darkcolor=BORDER[index], rowheight=round(34 * scale),
+                                 font=('Segoe UI', text_size), borderwidth=0, indent=round(18 * scale))
+            self.style.map(name, background=[('selected', SELECTION[index])],
                            foreground=[('selected', TEXT[index])])
-        self.style.configure('Camera.Treeview.Heading', background=BACKGROUND[index], foreground=TEXT[index],
-                             font=('Segoe UI', 10, 'bold'), padding=(8, 6))
+        self.style.configure('Camera.Treeview.Heading', background=HEADER[index], foreground=TEXT[index],
+                             font=('Segoe UI', -round(13 * scale), 'bold'),
+                             padding=(round(10 * scale), round(8 * scale)))
+        self.style.map('Camera.Treeview.Heading', background=[('active', SELECTION[index])])
+
+        def visit(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, ttk.Treeview):
+                    self._scale_table(child)
+                elif isinstance(child, tk.Menu) and not hasattr(child, '_apply_font_scaling'):
+                    child.configure(font=('Segoe UI', text_size))
+                visit(child)
+        visit(self)
+
+    def change_ui_scale(self, direction):
+        current = self.store.settings.get('ui_scale', 100) if self.store else 100
+        index = UI_SCALE_VALUES.index(current)
+        target = 100 if direction == 0 else UI_SCALE_VALUES[max(0, min(len(UI_SCALE_VALUES) - 1, index + direction))]
+        self.set_ui_scale(target)
+        return 'break'
+
+    def set_ui_scale(self, value):
+        if self.screen is None or self.grab_current() is not None or getattr(self.screen, '_busy', False):
+            if hasattr(self, '_scale_var'):
+                self._scale_var.set(getattr(self, '_ui_scale', 100))
+            return
+        if value == self.store.settings.get('ui_scale', 100):
+            return
+
+        def failed(error):
+            self._scale_var.set(self.store.settings.get('ui_scale', 100))
+            messagebox.showerror('Масштаб интерфейса', str(error), parent=self)
+
+        self.screen.run_store_task(lambda store: store.update_settings(ui_scale=value),
+                                   lambda _: self.screen.apply_settings(), failed)
 
     def _build_menu(self):
         admin_state = 'normal' if self.store.can_manage else 'disabled'
@@ -229,7 +318,8 @@ class App(ctk.CTk):
         cameras = tk.Menu(menu, tearoff=False)
         for title, command in [('Добавить камеру…', self.screen.add_camera), ('Свойства камеры…', self.screen.edit_camera),
                                ('Модули СИЗ…', self.screen.camera_settings), ('Удалить камеру…', self.screen.remove_camera)]:
-            cameras.add_command(label=title, command=command, state=admin_state)
+            state = 'normal' if title == 'Свойства камеры…' and self.screen.can_edit_cameras else admin_state
+            cameras.add_command(label=title, command=command, state=state)
         cameras.add_separator()
         cameras.add_command(label='Подключить', command=self.screen.connect_cameras)
         cameras.add_command(label='Отключить', command=self.screen.disconnect_cameras)
@@ -241,11 +331,23 @@ class App(ctk.CTk):
         view.add_command(label='Рабочие', command=lambda: self.show_section('Рабочие'))
         if self.store.can_manage:
             view.add_command(label='Инспекторы', command=lambda: self.show_section('Инспекторы'))
+        view.add_separator()
+        zoom = tk.Menu(view, tearoff=False)
+        self._scale_var = tk.IntVar(self, value=self.store.settings.get('ui_scale', 100))
+        for value in UI_SCALE_VALUES:
+            zoom.add_radiobutton(label=f'{value}%', variable=self._scale_var, value=value,
+                                 command=lambda value=value: self.set_ui_scale(value))
+        zoom.add_separator()
+        zoom.add_command(label='Увеличить', accelerator='Ctrl++', command=lambda: self.change_ui_scale(1))
+        zoom.add_command(label='Уменьшить', accelerator='Ctrl+−', command=lambda: self.change_ui_scale(-1))
+        zoom.add_command(label='Сбросить до 100%', accelerator='Ctrl+0', command=lambda: self.change_ui_scale(0))
+        view.add_cascade(label='Масштаб интерфейса', menu=zoom)
         menu.add_cascade(label='Вид', menu=view)
         settings = tk.Menu(menu, tearoff=False)
         settings.add_command(label='Настройки приложения…', command=self.screen.application_settings)
         menu.add_cascade(label='Настройки', menu=settings)
         self.configure(menu=menu)
+        self._sync_native_widgets()
 
     def report_callback_exception(self, exc_type, exc, traceback):
         messagebox.showerror('Safety Monitor', error_text(exc), parent=self)

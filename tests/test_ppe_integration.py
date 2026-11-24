@@ -31,14 +31,15 @@ class TileAnalysisTests(unittest.TestCase):
     def tile(self):
         frame = np.zeros((24, 32, 3), dtype=np.uint8)
         packet = SimpleNamespace(generation=1, sequence=5, frame=frame,
-                                 state='streaming', status='ok')
+                                 state='streaming', status='ok', captured_at=12.5)
         analysis = Mock()
         analysis.snapshot.return_value = None
         return SimpleNamespace(
             _closed=False, _after_id=None, _worker=SimpleNamespace(snapshot=lambda: packet),
             _generation=1, _last_packet_sequence=-1, _cached_frame=None,
             camera=Camera('Camera', source=0, rules=Rules(helmet=False, vest=True)),
-            workspace_name='Factory', model_path='weights/model-v2.pt',
+            workspace_name='Factory', workspace_id='zone-a', model_path='weights/model-v2.pt',
+            worker_ids=(1234, 5678),
             _analysis=analysis, _analysis_context=None, _analysis_epoch=0,
             _analysis_sequence=-1, _last_analysis_submit=0, _last_analysis_packet=None,
             _last_render_key=None, _set_status=Mock(), _clear_frame=Mock(),
@@ -49,7 +50,9 @@ class TileAnalysisTests(unittest.TestCase):
         tile = self.tile()
         VideoPlayerFrame._tick(tile)
         call = tile._analysis.submit.call_args
-        self.assertEqual(call.kwargs, {'required': ('vest',), 'model_path': 'weights/model-v2.pt'})
+        self.assertEqual(call.kwargs, {'required': ('vest',), 'model_path': 'weights/model-v2.pt',
+                                      'worker_ids': (1234, 5678), 'captured_at': 12.5,
+                                      'camera_context': ('zone-a', 0, 'tcp')})
 
     def test_annotated_frame_is_displayed_and_recorded_once(self):
         tile = self.tile()
@@ -64,7 +67,7 @@ class TileAnalysisTests(unittest.TestCase):
         tile.on_analysis.assert_called_once_with(tile.camera, 'Factory', result)
 
     def test_changed_rules_or_model_discard_old_inference(self):
-        for change in ('rules', 'model'):
+        for change in ('rules', 'model', 'roster'):
             with self.subTest(change=change):
                 tile = self.tile()
                 VideoPlayerFrame._tick(tile)
@@ -74,8 +77,10 @@ class TileAnalysisTests(unittest.TestCase):
                 if change == 'rules':
                     tile.camera.rules.vest = False
                     tile.camera.rules.gloves = True
-                else:
+                elif change == 'model':
                     tile.model_path = 'weights/model-v1.pt'
+                else:
+                    tile.worker_ids = (9999,)
                 VideoPlayerFrame._tick(tile)
                 tile.on_analysis.assert_not_called()
                 self.assertNotEqual(tile._analysis_context, old_key[:-1])

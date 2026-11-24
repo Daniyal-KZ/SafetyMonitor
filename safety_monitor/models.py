@@ -20,14 +20,20 @@ MODULE_LABELS: dict[str, str] = {
     "ear_protection": "Защита слуха",
 }
 
+UI_SCALE_VALUES = (80, 90, 100, 110, 120, 125, 150)
+VIEW_LAYOUT_LABELS = {'auto': 'Авто', '1': '1 камера', '2': '2 камеры',
+                      '4': '4 камеры · 2×2', '9': '9 камер · 3×3'}
+
 DEFAULT_SETTINGS: dict[str, str | int | bool] = {
     "theme": "Light",
+    "ui_scale": 100,
     "view_columns": 2,
+    "view_layout": "auto",
     "auto_connect": True,
     "reconnect_seconds": 5,
     "model_path": "best.pt",
 }
-PERSONAL_SETTINGS = frozenset({"theme", "view_columns", "auto_connect", "reconnect_seconds"})
+PERSONAL_SETTINGS = frozenset({"theme", "ui_scale", "view_columns", "view_layout", "auto_connect", "reconnect_seconds"})
 
 
 def _new_id() -> str:
@@ -76,10 +82,10 @@ def validate_source(source: int | str) -> int | str:
 
 def _validate_source(source: int | str, *, check_file: bool) -> int | str:
     if isinstance(source, bool) or not isinstance(source, (int, str)):
-        raise ValueError("Укажите RTSP-адрес, локальный видеофайл или номер USB-камеры.")
+        raise ValueError("Укажите RTSP-адрес, локальный видеофайл или выберите камеру компьютера.")
     if isinstance(source, int):
         if source < 0:
-            raise ValueError("Номер USB-камеры должен быть неотрицательным.")
+            raise ValueError("Номер устройства должен быть неотрицательным.")
         return source
     source = source.strip()
     if not source:
@@ -119,7 +125,7 @@ def source_label(source: int | str) -> str:
     """Human-readable source with all network credentials and query removed."""
 
     if isinstance(source, int) and not isinstance(source, bool):
-        return f"USB-камера {source}"
+        return f"Камера компьютера {source}"
     if not isinstance(source, str) or not source:
         return "Источник не задан"
     if "://" in source:
@@ -180,6 +186,10 @@ class WorkspaceStore(ABC):
         result = {**DEFAULT_SETTINGS, **settings}
         if not isinstance(result["theme"], str) or result["theme"] not in {"Light", "Dark", "System"}:
             raise ValueError("Выберите светлую, тёмную или системную тему.")
+        if type(result["ui_scale"]) is not int or result["ui_scale"] not in UI_SCALE_VALUES:
+            raise ValueError("Выберите масштаб интерфейса от 80% до 150% из списка.")
+        if not isinstance(result['view_layout'], str) or result['view_layout'] not in VIEW_LAYOUT_LABELS:
+            raise ValueError('Выберите раскладку камер из списка.')
         columns = result["view_columns"]
         if isinstance(columns, bool) or not isinstance(columns, int) or not 1 <= columns <= 3:
             raise ValueError("Количество столбцов должно быть от 1 до 3.")

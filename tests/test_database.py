@@ -4,6 +4,7 @@ Every run uses a new schema; application objects and events remain untouched.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import unittest
 from uuid import uuid4
@@ -207,6 +208,130 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(len(remaining), 1)
         with self.assertRaises(ValueError):
             self.db.list_events(self.inspector, limit=10000)
+
+    def test_identified_events_keep_identity_history_and_respect_zone_access(self):
+        worker = self.db.create_worker(self.admin, 'Daniyal', 'Worker')
+        stranger = self.db.create_worker(self.admin, 'Other', 'Zone')
+        store, zone = self.assigned_zone()
+        store.update_workspace(zone.id, zone.name, zone.inspector_ids, [worker])
+        camera = store.add_camera(zone.id, 'Camera', source=0)
+        event = self.db.record_event(self.inspector, camera.id, 'Ignored', 'Ignored', 1, b'person',
+                                     worker_id=worker, incident_key='session:track1:episode1')
+        unknown = self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 1, b'other',
+                                       worker_id=stranger, incident_key='session:track2:episode1')
+        rows = {row['id']: row for row in self.db.list_events(self.inspector)}
+        self.assertEqual((rows[event]['worker_id'], rows[event]['worker_name']), (worker, 'Daniyal Worker'))
+        self.assertEqual((rows[unknown]['worker_id'], rows[unknown]['worker_name']), (None, ''))
+        self.assertEqual(rows[event]['camera_name'], camera.name)
+        self.assertEqual([row['id'] for row in self.db.list_events(self.inspector, search=str(worker))], [event])
+        self.assertEqual([row['id'] for row in self.db.list_events(self.inspector, search='daniyal')], [event])
+        self.db.update_worker(self.admin, worker, 'Renamed', 'Worker')
+        self.db.delete_worker(self.admin, worker)
+        history = next(row for row in self.db.list_events(self.inspector) if row['id'] == event)
+        self.assertEqual((history['worker_id'], history['worker_name']), (worker, 'Daniyal Worker'))
+        self.assertEqual(self.db.event_snapshot(self.inspector, event), b'person')
+        stale = self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 1, b'stale',
+                                     worker_id=worker, incident_key='session:track3:episode1')
+        self.assertIsNone(next(row for row in self.db.list_events(self.inspector) if row['id'] == stale)['worker_id'])
+        store = DatabaseWorkspaceStore(self.db, self.admin)
+        store.update_workspace(zone.id, zone.name, [], [])
+        self.assertEqual(self.db.list_events(self.inspector, search=str(worker)), [])
+        with self.assertRaises(AccessDenied):
+            self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 1, b'forbidden',
+                                 worker_id=stranger, incident_key='forbidden')
+
+    def test_person_event_deduplication_is_per_incident_and_atomic(self):
+        first_worker = self.db.create_worker(self.admin, 'First', 'Worker')
+        second_worker = self.db.create_worker(self.admin, 'Second', 'Worker')
+        store, zone = self.assigned_zone()
+        store.update_workspace(zone.id, zone.name, zone.inspector_ids, [first_worker, second_worker])
+        camera = store.add_camera(zone.id, 'Camera', source=0)
+
+        def record(key, worker=None, kind='no_helmet'):
+            return self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 1, b'jpeg',
+                                        worker_id=worker, incident_key=key, kind=kind)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: record('track1', first_worker), range(2)))
+        self.assertIsNotNone(results[0])
+        self.assertEqual(results[0], results[1])
+        # A lost acknowledgement can be retried long after the old aggregate
+        # cooldown. The same episode is still durable, with its original ID.
+        with self.db.connect() as conn:
+            conn.execute("UPDATE events SET occurred_at=now()-interval '1 day' WHERE id=%s", (results[0],))
+        self.assertEqual(record('track1', second_worker), results[0])
+        self.assertIsNotNone(record('track2', second_worker))
+        unknown = record('unknown1')
+        self.assertIsNotNone(unknown)
+        self.assertIsNotNone(record('unknown2'))
+        self.assertEqual(record('unknown1', first_worker), unknown)
+        self.assertIsNotNone(record('track1', first_worker, 'no_vest'))
+        self.assertIsNotNone(record(None))
+        self.assertIsNone(record(None))
+        rows = self.db.list_events(self.inspector)
+        self.assertEqual(len(rows), 6)
+        first = next(row for row in rows if row['id'] in results)
+        self.assertEqual(first['worker_id'], first_worker)
+        self.assertEqual(sum(row['worker_id'] is None for row in rows), 3)
+
+    def test_identity_migration_preserves_aggregate_events_and_is_idempotent(self):
+        store, zone = self.assigned_zone()
+        camera = store.add_camera(zone.id, 'Camera', source=0)
+        original = self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 3, b'legacy')
+        with self.db.connect() as conn:
+            conn.execute('ALTER TABLE events DROP COLUMN worker_id, DROP COLUMN worker_name, DROP COLUMN incident_key')
+            conn.execute('DELETE FROM schema_version WHERE version=6')
+        for _ in range(2):
+            upgraded = Database(schema=self.schema, **self.options)
+            upgraded.initialize()
+        row = self.db.list_events(self.inspector)[0]
+        self.assertEqual((row['id'], row['object_count'], row['worker_id'], row['worker_name']),
+                         (original, 3, None, ''))
+        self.assertEqual(self.db.event_snapshot(self.inspector, original), b'legacy')
+        for kwargs in ({'worker_id': 1000}, {'incident_key': 'track'}):
+            with self.assertRaises(ValueError):
+                self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 2, b'multiple', **kwargs)
+        for kwargs in ({'worker_id': '1000'}, {'worker_id': 999}, {'incident_key': ''}, {'incident_key': 123}):
+            with self.assertRaises(ValueError):
+                self.db.record_event(self.inspector, camera.id, camera.name, zone.name, 1, b'invalid', **kwargs)
+
+    def test_delayed_events_require_unchanged_camera_source_zone_and_enabled_state(self):
+        store, zone = self.assigned_zone()
+        camera = store.add_camera(zone.id, 'Camera', source=0)
+        context = (zone.id, 0, 'tcp')
+
+        def record(key, expected=context):
+            return self.db.record_event(self.admin, camera.id, camera.name, zone.name, 1, b'jpeg',
+                                        incident_key=key, camera_context=expected)
+
+        self.assertIsNotNone(record('current'))
+        store.update_camera(zone.id, camera.id, name=camera.name, description='', source=1,
+                            transport='tcp', enabled=True)
+        self.assertIsNone(record('old-source'))
+        self.assertIsNotNone(record('new-source', (zone.id, 1, 'tcp')))
+        store.update_camera(zone.id, camera.id, name=camera.name, description='', source=1,
+                            transport='udp', enabled=True)
+        self.assertIsNone(record('old-transport', (zone.id, 1, 'tcp')))
+        store.update_camera(zone.id, camera.id, name=camera.name, description='', source=1,
+                            transport='udp', enabled=False)
+        self.assertIsNone(record('disabled', (zone.id, 1, 'udp')))
+        other = store.add_workspace('Other zone')
+        document, revision = self.db.load_config(self.admin)
+        original = next(item for item in document['workspaces'] if item['id'] == zone.id)
+        target = next(item for item in document['workspaces'] if item['id'] == other.id)
+        moved = original['cameras'].pop()
+        moved['enabled'] = True
+        target['cameras'].append(moved)
+        self.db.save_config(self.admin, document, revision)
+        self.assertIsNone(record('old-zone', (zone.id, 1, 'udp')))
+        self.assertIsNotNone(record('new-zone', (other.id, 1, 'udp')))
+        store = DatabaseWorkspaceStore(self.db, self.admin)
+        store.remove_camera(other.id, camera.id)
+        self.assertIsNone(record('removed', (other.id, 1, 'udp')))
+        self.assertEqual(len(self.db.list_events(self.admin)), 3)
+        for invalid in ((), (zone.id, 0), ('', 0, 'tcp'), (zone.id, True, 'tcp'), (zone.id, 0, 'http')):
+            with self.assertRaises(ValueError):
+                record('invalid', invalid)
 
     def test_unmapped_legacy_events_are_visible_only_to_administrator(self):
         event_id = self.db.record_event(self.admin, 'legacy-camera', 'Old camera',

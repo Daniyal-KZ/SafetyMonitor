@@ -63,6 +63,44 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual(workspaces[0].inspector_ids, [])
         self.assertEqual(workspaces[0].worker_ids, [])
 
+    def test_legacy_preferences_default_to_normal_scale(self):
+        _, settings = self.store._decode(dict(
+            version=1, settings={'theme': 'Dark', 'view_columns': 3}, workspaces=[]))
+        self.assertEqual(settings['ui_scale'], 100)
+        self.assertEqual(settings['theme'], 'Dark')
+        self.assertEqual(settings['view_columns'], 3)
+        self.assertEqual(settings['view_layout'], 'auto')
+
+    def test_camera_layout_preferences_validate_and_roundtrip(self):
+        for layout in ('auto', '1', '2', '4', '9'):
+            self.store.update_settings(view_layout=layout)
+            self.assertEqual(self.store.restored().settings['view_layout'], layout)
+        for invalid in (None, 4, True, '3', '16', [], {}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.update_settings(view_layout=invalid)
+            self.assertEqual(self.store.settings['view_layout'], '9')
+
+    def test_ui_scale_roundtrip_and_failed_save_keep_previous_preference(self):
+        for scale in (80, 90, 100, 110, 120, 125, 150):
+            with self.subTest(scale=scale):
+                self.store.update_settings(ui_scale=scale)
+                self.assertEqual(self.store.restored().settings['ui_scale'], scale)
+        saved = copy.deepcopy(self.store.snapshot)
+        self.store.fail_save = True
+        with self.assertRaises(OSError):
+            self.store.update_settings(ui_scale=90)
+        self.assertEqual(self.store.settings['ui_scale'], 150)
+        self.assertEqual(self.store.snapshot, saved)
+
+    def test_invalid_ui_scale_does_not_change_existing_preference(self):
+        self.store.update_settings(ui_scale=110)
+        saved = copy.deepcopy(self.store.snapshot)
+        for scale in (True, False, None, '100', 100.0, 0, 79, 95, 151, [], {}):
+            with self.subTest(scale=scale), self.assertRaises(ValueError):
+                self.store.update_settings(ui_scale=scale)
+            self.assertEqual(self.store.settings['ui_scale'], 110)
+            self.assertEqual(self.store.snapshot, saved)
+
     def test_empty_start_and_roundtrip_preserve_ids_rules_settings(self):
         self.assertEqual(self.store.workspaces, [])
         workspace = self.store.add_workspace("  Production  ")
@@ -218,7 +256,7 @@ class SourceValidationTests(unittest.TestCase):
             source_label("rtsp://user:SECRET@[2001:db8::1]:554/live?token=PRIVATE"),
             "rtsp://[2001:db8::1]:554/live",
         )
-        self.assertEqual(source_label(0), "USB-камера 0")
+        self.assertEqual(source_label(0), "Камера компьютера 0")
         self.assertEqual(source_label("rtsp://user:SECRET@camera:bad/live"), "RTSP-камера")
 
 

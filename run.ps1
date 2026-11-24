@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('run', 'prepare', 'train', 'test', 'setup', 'setup-rfdetr', 'setup-training')]
+    [ValidateSet('run', 'prepare', 'train', 'test', 'setup', 'setup-rfdetr', 'setup-training', 'setup-ocr', 'setup-gpu', 'check-gpu')]
     [string]$Action = 'run',
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -37,6 +37,21 @@ switch ($Action) {
     'train'   { & $pythonExe train_weights.py @ExtraArgs }
     'setup-rfdetr' { & $pythonExe -m pip install -r requirements-rfdetr.txt }
     'setup-training' { & $pythonExe -m pip install -r requirements-rfdetr-training.txt }
+    'setup-ocr' {
+        & $pythonExe -m pip install -r requirements-ocr.txt --cache-dir .cache/pip
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; prepare_ocr(download=True)'
+    }
+    'setup-gpu' {
+        & $pythonExe -m pip install torch==2.14.1+cu126 torchvision==0.29.1+cu126 --index-url https://download.pytorch.org/whl/cu126 --cache-dir .cache/pip
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $pythonExe -m pip install -r requirements-rfdetr.txt -r requirements-ocr.txt --cache-dir .cache/pip
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; prepare_ocr(download=True)'
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $pythonExe check_gpu.py @ExtraArgs
+    }
+    'check-gpu' { & $pythonExe check_gpu.py @ExtraArgs }
     'test'    { & $pythonExe -m unittest discover -s tests -v }
 }
 exit $LASTEXITCODE

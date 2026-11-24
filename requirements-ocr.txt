@@ -1,0 +1,4 @@
+# Printed worker ID recognition; GPU wheels are installed by run.ps1 setup-gpu.
+-r requirements.txt
+easyocr==1.7.2
+opencv-python-headless>=4.10,<5.0

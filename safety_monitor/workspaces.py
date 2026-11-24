@@ -8,6 +8,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from .dialogs import WorkspaceDialog
+from .windows import center_window
 from .models import Camera, Workspace, WorkspaceStore
 from .theme import BACKGROUND, BLUE, BORDER, MUTED, SURFACE, TEXT, font, button
 
@@ -16,7 +17,7 @@ class WorkspaceManager(ctk.CTkFrame):
     def __init__(self, master, store: WorkspaceStore,
                  on_select: Callable[[Workspace, Camera | None], None],
                  on_delete: Callable[[], None]) -> None:
-        super().__init__(master, fg_color=SURFACE, corner_radius=0,
+        super().__init__(master, fg_color=SURFACE, corner_radius=5,
                          border_color=BORDER, border_width=1, width=240)
         self.store = store
         self.on_select = on_select
@@ -28,23 +29,23 @@ class WorkspaceManager(ctk.CTkFrame):
         self._refreshing = False
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
-        ctk.CTkLabel(self, text="Рабочие зоны", font=font(14, "bold"), text_color=TEXT,
-                     anchor="w").grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(10, 6))
+        ctk.CTkLabel(self, text="Рабочие зоны", font=font(15, "bold"), text_color=TEXT,
+                     anchor="w").grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(12, 10))
         actions = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
         actions.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="ew")
         actions.grid_columnconfigure((0, 1), weight=1)
         for column, (text, command) in enumerate((("Создать…", self.create_workspace),
                                                    ("Открыть…", self.open_workspace))):
-            ctk.CTkButton(actions, text=text, command=command, height=28, width=95,
+            button(actions, text=text, command=command, height=32, width=95,
                           state='disabled' if column == 0 and not store.can_manage else 'normal',
-                          corner_radius=3, fg_color=BACKGROUND, text_color=TEXT,
+                          corner_radius=5, fg_color=BACKGROUND, text_color=TEXT,
                           border_color=BORDER, border_width=1, hover_color=BORDER,
                           font=font(12)).grid(row=0, column=column, sticky="ew", padx=(0, 4) if column == 0 else (4, 0))
         self.rename_button = button(actions, text='Изменить…', command=self.rename_workspace,
-                                    width=95, height=28, fg_color=BACKGROUND, state='disabled')
+                                    width=95, height=32, fg_color=BACKGROUND, state='disabled')
         self.rename_button.grid(row=1, column=0, sticky='ew', padx=(0, 4), pady=(6, 0))
         self.delete_button = button(actions, text='Удалить…', command=self.on_delete,
-                                    width=95, height=28, fg_color=BACKGROUND, state='disabled')
+                                    width=95, height=32, fg_color=BACKGROUND, state='disabled')
         self.delete_button.grid(row=1, column=1, sticky='ew', padx=(4, 0), pady=(6, 0))
         self.tree = ttk.Treeview(self, show="tree", selectmode="browse", style="Navigation.Treeview")
         self.tree.grid(row=2, column=0, sticky="nsew", padx=(1, 0), pady=(0, 1))
@@ -147,6 +148,7 @@ class WorkspaceManager(ctk.CTkFrame):
             self.selection_dialog.focus_set()
             return
         dialog = ctk.CTkToplevel(self)
+        dialog.attributes('-alpha', 0)
         self.selection_dialog = dialog
         dialog.title("Открыть рабочую зону")
         dialog.geometry("440x380")
@@ -170,14 +172,16 @@ class WorkspaceManager(ctk.CTkFrame):
 
         buttons = ctk.CTkFrame(dialog, fg_color="transparent")
         buttons.grid(row=2, column=0, sticky="e", padx=16, pady=12)
-        ctk.CTkButton(buttons, text="Отмена", width=95, height=30, corner_radius=3,
+        button(buttons, text="Отмена", width=95,
                       fg_color=SURFACE, text_color=TEXT, border_color=BORDER, border_width=1,
                       command=dialog.destroy).grid(row=0, column=0, padx=(0, 8))
-        ctk.CTkButton(buttons, text="Открыть", width=95, height=30, corner_radius=3,
-                      fg_color=BLUE, command=open_selected).grid(row=0, column=1)
+        button(buttons, text="Открыть", width=95, border_width=0,
+                      fg_color=BLUE, text_color='#FFFFFF', command=open_selected).grid(row=0, column=1)
         tree.bind("<Double-1>", open_selected)
         dialog.bind("<Return>", open_selected)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        center_window(dialog, self)
+        dialog.attributes('-alpha', 1)
         dialog.grab_set()
 
     def close(self) -> None:

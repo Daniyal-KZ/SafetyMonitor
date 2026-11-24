@@ -19,42 +19,42 @@ class IncidentTests(unittest.TestCase):
         return self.coordinator.observe(camera, 0, workspace, track or self.track, missing, clear,
                                         self.frame if frame is None else frame, now)
 
-    def test_waits_30_seconds_then_logs_once_for_long_stay(self):
-        for second in range(30):
+    def test_waits_20_seconds_then_logs_once_for_long_stay(self):
+        for second in range(20):
             self.assertEqual(self.observe(second)[1], ())
-        person, missing = self.observe(30)
+        person, missing = self.observe(20)
         self.assertEqual(missing, ('helmet',))
         self.coordinator.mark_logged(person, missing)
-        for second in range(31, 300):
+        for second in range(21, 300):
             self.assertEqual(self.observe(second)[1], ())
 
     def test_two_cameras_share_timer_without_double_speed_or_duplicates(self):
-        for second in range(30):
+        for second in range(20):
             one, missing = self.observe(second, 'a')
             two, missing2 = self.observe(second, 'b')
             self.assertEqual(one.id, two.id)
             self.assertEqual(missing + missing2, ())
-        one, missing = self.observe(30, 'b')
+        one, missing = self.observe(20, 'b')
         self.assertEqual(missing, ('helmet',))
         self.coordinator.mark_logged(one, missing)
-        self.assertEqual(self.observe(30, 'a')[1], ())
+        self.assertEqual(self.observe(20, 'a')[1], ())
 
     def test_camera_handoff_carries_timer(self):
-        for second in range(20):
+        for second in range(10):
             first, _ = self.observe(second, 'a')
-        for second in range(20, 30):
+        for second in range(10, 20):
             other, missing = self.observe(second, 'b')
             self.assertEqual(other.id, first.id)
             self.assertEqual(missing, ())
-        self.assertEqual(self.observe(30, 'b')[1], ('helmet',))
+        self.assertEqual(self.observe(20, 'b')[1], ('helmet',))
 
     def test_putting_on_ppe_cancels_pending_event(self):
-        for second in range(29):
+        for second in range(19):
             self.observe(second)
-        self.assertEqual(self.observe(29, missing=(), clear=('helmet',))[1], ())
-        for second in range(30, 60):
+        self.assertEqual(self.observe(19, missing=(), clear=('helmet',))[1], ())
+        for second in range(20, 40):
             self.assertEqual(self.observe(second)[1], ())
-        self.assertEqual(self.observe(60)[1], ('helmet',))
+        self.assertEqual(self.observe(40)[1], ('helmet',))
 
     def test_recovery_rearms_only_after_five_seconds_of_visible_ppe(self):
         for second in range(31):
@@ -65,16 +65,16 @@ class IncidentTests(unittest.TestCase):
         self.assertTrue(person.rules['helmet'].logged)
         self.observe(36, missing=(), clear=('helmet',))
         self.assertFalse(person.rules['helmet'].logged)
-        for second in range(37, 67):
+        for second in range(37, 57):
             self.assertEqual(self.observe(second)[1], ())
-        self.assertEqual(self.observe(67)[1], ('helmet',))
+        self.assertEqual(self.observe(57)[1], ('helmet',))
 
     def test_long_gap_resets_timer_but_remembers_logged_violation(self):
         for second in range(20):
             self.observe(second)
-        for second in range(40, 70):
+        for second in range(40, 60):
             self.assertEqual(self.observe(second, 'b')[1], ())
-        person, missing = self.observe(70, 'b')
+        person, missing = self.observe(60, 'b')
         self.coordinator.mark_logged(person, missing)
         self.assertEqual(self.observe(120, 'a')[1], ())
         self.assertTrue(person.rules['helmet'].logged)

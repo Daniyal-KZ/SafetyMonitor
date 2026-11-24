@@ -30,13 +30,14 @@ def _write_rows(database, token, handle, search, state):
     count, before = 0, None
     writer = csv.writer(handle, delimiter=';')
     writer.writerow(['ID', 'Время', 'Объект', 'Камера', 'Вид нарушения', 'Количество',
-                     'Статус', 'Проверил', 'Время проверки', 'Комментарий'])
+                     'ID рабочего', 'Рабочий', 'Статус', 'Проверил', 'Время проверки', 'Комментарий'])
     while True:
         rows = database.list_events(token, search, state, before)
         for row in rows:
             values = [row['id'], row['occurred_at'].astimezone().isoformat(timespec='seconds'),
                       row['workspace_name'], row['camera_name'], violation_label(row['kind']),
-                      row['object_count'], 'Просмотрено' if row['reviewed_at'] else 'Новое',
+                      row['object_count'], row.get('worker_id'), row.get('worker_name') or 'Не определён',
+                      'Просмотрено' if row['reviewed_at'] else 'Новое',
                       row['reviewer'], row['reviewed_at'].astimezone().isoformat(timespec='seconds')
                       if row['reviewed_at'] else '', row['note']]
             writer.writerow([safe_cell(value) for value in values])

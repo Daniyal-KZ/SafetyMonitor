@@ -255,6 +255,8 @@ class WorkersFrame(ctk.CTkFrame):
         self.edit_button.grid(row=0, column=1, padx=(0, 8))
         self.delete_button = button(controls, text='Удалить…', command=self.delete_worker, width=110, state='disabled')
         self.delete_button.grid(row=0, column=2)
+        self._controls_compact = None
+        toolbar.bind('<Configure>', self._layout_controls)
         if not self.can_manage:
             controls.grid_remove()
             self.add_button.configure(state='disabled')
@@ -265,6 +267,8 @@ class WorkersFrame(ctk.CTkFrame):
             command=lambda: self.set_workspace(None), width=150)
         self.all_workspaces_button.grid(row=2, column=1, pady=(8, 0))
         body = ctk.CTkFrame(self, fg_color='transparent')
+        self._body = body
+        self._compact_detail = None
         body.grid(row=1, column=0, sticky='nsew', padx=12)
         body.grid_columnconfigure(0, weight=1)
         body.grid_rowconfigure(0, weight=1)
@@ -273,28 +277,86 @@ class WorkersFrame(ctk.CTkFrame):
         self.table.grid(row=0, column=0, sticky='nsew')
         for key, title, width in [('id', 'ID', 65), ('last', 'Фамилия', 160),
                                   ('first', 'Имя', 150), ('photo', 'Фото', 65)]:
-            self.table.heading(key, text=title)
-            self.table.column(key, width=width, minwidth=55, stretch=key in {'first', 'last'})
+            self.table.heading(key, text=title, anchor='w')
+            self.table.column(key, width=width, minwidth=55 if key in {'id', 'photo'} else 110,
+                              stretch=key in {'first', 'last'})
         scroll = ctk.CTkScrollbar(body, command=self.table.yview, width=12)
         scroll.grid(row=0, column=1, sticky='ns')
         self.table.configure(yscrollcommand=scroll.set)
+        horizontal = ctk.CTkScrollbar(body, orientation='horizontal', command=self.table.xview, height=12)
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.table.configure(xscrollcommand=horizontal.set)
         self.table.bind('<<TreeviewSelect>>', self.select_worker)
         self.table.bind('<Double-1>', lambda _: self.edit_worker())
-        details = ctk.CTkFrame(body, fg_color=BACKGROUND, corner_radius=3, width=230,
+        details = ctk.CTkFrame(body, fg_color=BACKGROUND, corner_radius=5, width=230,
                               border_color=BORDER, border_width=1)
+        self._details = details
         details.grid(row=0, column=2, sticky='ns', padx=(12, 0))
         details.grid_columnconfigure(0, weight=1)
         self._placeholder = ctk.CTkImage(light_image=Image.new('RGB', (1, 1)), size=(1, 1))
         self._image = self._placeholder
         self.preview = ctk.CTkLabel(details, text='Фото не выбрано', image=self._placeholder,
-                                    width=200, height=200, text_color=MUTED)
+                                    width=200, height=200, text_color=MUTED, font=font(12))
         self.preview.grid(row=0, column=0, padx=12, pady=(12, 6))
         self.metadata = ctk.CTkLabel(details, text='Выберите рабочего.', text_color=TEXT,
-                                     font=font(13), wraplength=205, justify='left')
+                                     font=font(14), wraplength=205, justify='left', anchor='w')
         self.metadata.grid(row=1, column=0, sticky='ew', padx=12, pady=6)
         self.status = ctk.CTkLabel(self, text='', text_color=MUTED, font=font(12), anchor='w')
         self.status.grid(row=2, column=0, sticky='ew', padx=12, pady=10)
+        body.bind('<Configure>', self._layout_detail)
         self.refresh()
+
+    def _layout_detail(self, _event=None):
+        compact = self._body.winfo_width() / self._get_widget_scaling() < 620
+        short = compact and self._body.winfo_height() / self._get_widget_scaling() < 280
+        layout = (compact, short, self._detail is not None)
+        if layout == getattr(self, '_detail_layout', None):
+            return
+        self._detail_layout = layout
+        self._compact_detail = compact
+        if short:
+            # Keep the table usable when zoom leaves little vertical space.
+            self.preview.grid_remove()
+            self._details.grid_columnconfigure(0, weight=1)
+            self._details.grid_columnconfigure(1, weight=0)
+            self.metadata.grid(row=0, column=0, sticky='ew', padx=12, pady=6)
+            if self._detail is not None:
+                self._details.grid(row=2, column=0, columnspan=2, sticky='ew', padx=0, pady=(6, 0))
+            else:
+                self._details.grid_remove()
+        elif compact:
+            self._details.grid(row=2, column=0, columnspan=2, sticky='ew', padx=0, pady=(10, 0))
+            self._details.grid_columnconfigure(0, weight=0)
+            self._details.grid_columnconfigure(1, weight=1)
+            self.preview.configure(width=110, height=110, wraplength=100)
+            self.preview.grid(row=0, column=0, padx=12, pady=12)
+            self.metadata.grid(row=0, column=1, sticky='ew', padx=(0, 12), pady=12)
+        else:
+            self._details.grid(row=0, column=2, columnspan=1, sticky='ns', padx=(12, 0), pady=0)
+            self._details.grid_columnconfigure(0, weight=1)
+            self._details.grid_columnconfigure(1, weight=0)
+            self.preview.configure(width=200, height=200, wraplength=190)
+            self.preview.grid(row=0, column=0, padx=12, pady=(12, 6))
+            self.metadata.grid(row=1, column=0, sticky='ew', padx=12, pady=6)
+        self._size_detail_photo()
+
+    def _layout_controls(self, event):
+        compact = event.width / self._get_widget_scaling() < 420
+        if compact == self._controls_compact:
+            return
+        self._controls_compact = compact
+        self.add_button.grid_configure(row=0, column=0, columnspan=2 if compact else 1,
+                                        sticky='w', pady=(0, 8) if compact else 0)
+        self.edit_button.grid_configure(row=1 if compact else 0, column=0 if compact else 1)
+        self.delete_button.grid_configure(row=1 if compact else 0, column=1 if compact else 2)
+
+    def _size_detail_photo(self):
+        if self._image is self._placeholder:
+            return
+        image = self._image.cget('light_image')
+        bound = 100 if self._compact_detail else 180
+        factor = min(1, bound / max(image.size))
+        self._image.configure(size=(max(1, round(image.width * factor)), max(1, round(image.height * factor))))
 
     @property
     def _busy(self):
@@ -317,6 +379,7 @@ class WorkersFrame(ctk.CTkFrame):
         self._update_actions()
 
     def _update_actions(self):
+        self._layout_detail()
         state = 'normal' if self.can_manage and self._detail and not self._writing else 'disabled'
         self.edit_button.configure(state=state)
         self.delete_button.configure(state=state)
@@ -398,6 +461,7 @@ class WorkersFrame(ctk.CTkFrame):
             self._detail = worker
             self._image = (ctk.CTkImage(light_image=image, dark_image=image, size=image.size)
                            if image else self._placeholder)
+            self._size_detail_photo()
             self.preview.configure(image=self._image, text='' if image else 'Фото не добавлено')
             self.metadata.configure(text=f"{worker['last_name']} {worker['first_name']}\nID: {worker_id:04d}")
             self._update_actions()
@@ -500,6 +564,8 @@ class InspectorsFrame(ctk.CTkFrame):
         self.delete_button.grid(row=0, column=2, padx=(0, 8))
         self.refresh_button = button(toolbar, text='Обновить', command=self.refresh, width=100)
         self.refresh_button.grid(row=0, column=3)
+        self._toolbar_compact = None
+        toolbar.bind('<Configure>', self._layout_toolbar)
         body = ctk.CTkFrame(self, fg_color='transparent')
         body.grid(row=1, column=0, sticky='nsew', padx=12)
         body.grid_columnconfigure(0, weight=1)
@@ -507,17 +573,20 @@ class InspectorsFrame(ctk.CTkFrame):
         self.table = ttk.Treeview(body, columns=('id', 'name', 'username'), show='headings',
                                   selectmode='browse', style='Camera.Treeview')
         self.table.grid(row=0, column=0, sticky='nsew')
-        self.table.heading('id', text='ID')
-        self.table.heading('name', text='Имя и фамилия')
-        self.table.heading('username', text='Логин')
+        self.table.heading('id', text='ID', anchor='w')
+        self.table.heading('name', text='Имя и фамилия', anchor='w')
+        self.table.heading('username', text='Логин', anchor='w')
         self.table.column('id', width=70, minwidth=55, stretch=False)
-        self.table.column('name', width=300)
-        self.table.column('username', width=200)
+        self.table.column('name', width=300, minwidth=180)
+        self.table.column('username', width=200, minwidth=120)
         scroll = ctk.CTkScrollbar(body, command=self.table.yview, width=12)
         scroll.grid(row=0, column=1, sticky='ns')
         self.table.configure(yscrollcommand=scroll.set)
         self.table.bind('<<TreeviewSelect>>', self.select_inspector)
         self.table.bind('<Double-1>', lambda _: self.edit_inspector())
+        horizontal = ctk.CTkScrollbar(body, orientation='horizontal', command=self.table.xview, height=12)
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.table.configure(xscrollcommand=horizontal.set)
         self.status = ctk.CTkLabel(self, text='', font=font(12), text_color=MUTED, anchor='w')
         self.status.grid(row=2, column=0, sticky='ew', padx=12, pady=10)
         self.refresh()
@@ -525,6 +594,16 @@ class InspectorsFrame(ctk.CTkFrame):
     @property
     def _busy(self):
         return self._jobs.any_running()
+
+    def _layout_toolbar(self, event):
+        compact = event.width / self._get_widget_scaling() < 535
+        if compact == self._toolbar_compact:
+            return
+        self._toolbar_compact = compact
+        self.add_button.grid_configure(row=0, column=0, pady=(0, 8) if compact else 0)
+        self.edit_button.grid_configure(row=1 if compact else 0, column=0 if compact else 1, sticky='w')
+        self.delete_button.grid_configure(row=1 if compact else 0, column=1 if compact else 2, sticky='w')
+        self.refresh_button.grid_configure(row=0, column=1 if compact else 3, pady=(0, 8) if compact else 0)
 
     def _update_actions(self):
         available = self.can_manage and not self._loading and not self._writing

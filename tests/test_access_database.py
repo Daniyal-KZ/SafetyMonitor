@@ -1,6 +1,8 @@
 """PostgreSQL access, personnel and preference regressions in isolated schemas."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import asdict
 from io import BytesIO
 import os
 from pathlib import Path
@@ -13,7 +15,62 @@ import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from safety_monitor.database import AccessDenied, Database, DatabaseWorkspaceStore
+from safety_monitor.database import AccessDenied, Database, DatabaseWorkspaceStore, User
+from safety_monitor.models import Camera, DEFAULT_SETTINGS, Workspace
+
+
+class InspectorCameraScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.user = User(2, 'inspector', 'Inspector', 'inspector')
+        self.visible = Workspace('Assigned', inspector_ids=[2], worker_ids=[1000],
+                                 cameras=[Camera('Gate', source=0, display_id=1000)])
+        self.hidden = Workspace('Hidden', cameras=[Camera('Private', source=1, display_id=1001)])
+        self.current = dict(version=1, settings=dict(DEFAULT_SETTINGS),
+                            workspaces=[asdict(self.visible), asdict(self.hidden)])
+        self.incoming = deepcopy(self.current)
+        self.incoming['workspaces'] = self.incoming['workspaces'][:1]
+
+    def test_property_changes_preserve_hidden_zones_and_shared_settings(self):
+        camera = self.incoming['workspaces'][0]['cameras'][0]
+        camera.update(name='New name', description='Gate 2', source=2, transport='udp', enabled=False)
+        self.incoming['settings']['ui_scale'] = 150
+        merged = Database._merge_inspector_cameras(self.user, self.incoming, self.current)
+        self.assertEqual(merged['workspaces'][0]['cameras'][0], camera)
+        self.assertEqual(merged['workspaces'][1], self.current['workspaces'][1])
+        self.assertEqual(merged['settings'], self.current['settings'])
+        self.assertEqual(self.current['workspaces'][0]['cameras'][0]['name'], 'Gate')
+
+    def test_camera_add_remove_move_and_ppe_changes_are_denied(self):
+        mutations = (
+            lambda cameras: cameras.append(asdict(Camera('Added', source=3))),
+            lambda cameras: cameras.clear(),
+            lambda cameras: cameras[0].update(id=self.hidden.cameras[0].id, display_id=None),
+            lambda cameras: cameras[0]['rules'].update(helmet=False),
+        )
+        for mutation in mutations:
+            incoming = deepcopy(self.incoming)
+            mutation(incoming['workspaces'][0]['cameras'])
+            with self.subTest(mutation=mutation), self.assertRaises(AccessDenied):
+                Database._merge_inspector_cameras(self.user, incoming, self.current)
+
+    def test_zone_metadata_assignments_and_global_model_changes_are_denied(self):
+        for values in ({'name': 'Renamed'}, {'worker_ids': []}, {'inspector_ids': [2, 3]}):
+            incoming = deepcopy(self.incoming)
+            incoming['workspaces'][0].update(values)
+            with self.subTest(values=values), self.assertRaises(AccessDenied):
+                Database._merge_inspector_cameras(self.user, incoming, self.current)
+        self.incoming['settings']['model_path'] = 'different.pt'
+        with self.assertRaises(AccessDenied):
+            Database._merge_inspector_cameras(self.user, self.incoming, self.current)
+
+    def test_revoked_or_injected_workspace_is_denied(self):
+        self.current['workspaces'][0]['inspector_ids'] = []
+        with self.assertRaises(AccessDenied):
+            Database._merge_inspector_cameras(self.user, self.incoming, self.current)
+        self.current['workspaces'][0]['inspector_ids'] = [2]
+        self.incoming['workspaces'].append(asdict(self.hidden))
+        with self.assertRaises(AccessDenied):
+            Database._merge_inspector_cameras(self.user, self.incoming, self.current)
 
 
 @unittest.skipUnless(os.getenv('SAFETY_MONITOR_TEST_DB') == '1', 'PostgreSQL integration tests are opt-in')
@@ -47,20 +104,31 @@ class WorkspaceAccessTests(unittest.TestCase):
     def test_personal_settings_survive_login_without_mutating_other_accounts_or_revision(self):
         inspector = DatabaseWorkspaceStore(self.db, self.inspector)
         original_revision = inspector.revision
-        inspector.update_settings(theme='Dark', view_columns=3, auto_connect=False, reconnect_seconds=9)
+        inspector.update_settings(theme='Dark', ui_scale=125, view_columns=3, view_layout='4',
+                                  auto_connect=False, reconnect_seconds=9)
         self.assertEqual(inspector.revision, original_revision)
         self.store.reload()
         self.assertEqual(self.store.settings['theme'], 'Light')
+        self.assertEqual(self.store.settings['ui_scale'], 100)
+        self.assertEqual(self.store.settings['view_layout'], 'auto')
         self.assertEqual(self.store.revision, original_revision)
-        self.store.update_settings(theme='System', model_path='weights/model-v2.pt')
+        self.store.update_settings(theme='System', ui_scale=90, model_path='weights/model-v2.pt')
         self.db.logout(self.inspector)
         token = self.db.login('daniyal', '12345')
         reloaded = DatabaseWorkspaceStore(self.db, token)
         self.assertEqual(reloaded.settings['theme'], 'Dark')
+        self.assertEqual(reloaded.settings['ui_scale'], 125)
         self.assertEqual(reloaded.settings['view_columns'], 3)
+        self.assertEqual(reloaded.settings['view_layout'], '4')
         self.assertFalse(reloaded.settings['auto_connect'])
         self.assertEqual(reloaded.settings['reconnect_seconds'], 9)
         self.assertEqual(reloaded.settings['model_path'], 'weights/model-v2.pt')
+        admin_reloaded = DatabaseWorkspaceStore(self.db, self.admin)
+        self.assertEqual(admin_reloaded.settings['ui_scale'], 90)
+        # Saving a workspace must not publish this admin's zoom to other users.
+        admin_reloaded.add_workspace('Scale remains personal')
+        reloaded.reload()
+        self.assertEqual(reloaded.settings['ui_scale'], 125)
         with self.assertRaises(AccessDenied):
             reloaded.update_settings(model_path='best.pt')
         with self.assertRaises(AccessDenied):
@@ -132,6 +200,48 @@ class WorkspaceAccessTests(unittest.TestCase):
         with self.assertRaises(AccessDenied):
             self.db.record_event(recorder, camera.id, camera.name, zone.name, 1, b'jpeg', kind='no_vest')
         self.db.release_recording_token(recorder)
+
+    def test_inspector_edits_only_existing_camera_properties_in_assigned_zones(self):
+        zone = self.zone(inspectors=[self.inspector_id])
+        camera = self.store.add_camera(zone.id, 'Gate', source=0)
+        hidden = self.zone('Hidden')
+        self.store.add_camera(hidden.id, 'Private', source=1)
+        inspector = DatabaseWorkspaceStore(self.db, self.inspector)
+        self.assertTrue(inspector.can_edit_cameras)
+        self.assertFalse(inspector.can_manage)
+        inspector.update_camera(zone.id, camera.id, name='Updated gate', description='Entrance',
+                                source=2, transport='udp', enabled=False)
+        edited = inspector.get_workspace(zone.id).cameras[0]
+        self.assertEqual(edited.display_id, camera.display_id)
+        self.store.reload()
+        self.assertEqual(self.store.get_workspace(zone.id).cameras[0].name, 'Updated gate')
+        self.assertEqual(self.store.get_workspace(hidden.id).cameras[0].name, 'Private')
+        document, revision = self.db.load_config(self.inspector)
+        returned, _ = self.db.save_config(self.inspector, document, revision, return_document=True)
+        self.assertEqual([item['id'] for item in returned['workspaces']], [zone.id])
+        inspector.reload()
+        for operation in (
+            lambda: inspector.add_camera(zone.id, 'Forbidden', source=3),
+            lambda: inspector.remove_camera(zone.id, camera.id),
+            lambda: inspector.rename_workspace(zone.id, 'Forbidden'),
+            lambda: inspector.remove_workspace(zone.id),
+        ):
+            with self.assertRaises(AccessDenied):
+                operation()
+        draft = inspector.fork()
+        draft.get_workspace(zone.id).cameras[0].rules.helmet = False
+        with self.assertRaises(AccessDenied):
+            draft.save()
+        draft = inspector.fork()
+        draft.get_workspace(zone.id).cameras[0].display_id = 9999
+        with self.assertRaises(ValueError):
+            draft.save()
+        self.store.reload()
+        self.store.update_workspace(zone.id, zone.name, [], [])
+        with self.assertRaises(AccessDenied):
+            inspector.update_camera(zone.id, camera.id, name='Revoked', description='',
+                                    source=4, transport='tcp', enabled=True)
+        self.assertEqual(inspector.get_workspace(zone.id).cameras[0].name, 'Updated gate')
 
     def test_worker_photo_update_delete_and_stale_assignment_rollback(self):
         output = BytesIO()

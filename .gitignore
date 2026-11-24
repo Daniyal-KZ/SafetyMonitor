@@ -16,6 +16,7 @@ data/
 runs/
 *.pt
 weights/training.lock
+weights/ocr/
 .env
 .env.*
 !.env.example

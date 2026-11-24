@@ -209,10 +209,14 @@ class Database:
 
     def save_config(self, token: str, document: dict, revision: int,
                     *, return_document: bool = False) -> int | tuple[dict, int]:
-        self.user(token, admin=True)
+        user = self.user(token)
         _, settings = WorkspaceStore._decode(document)
         with self.connect() as conn:
             current = self._config_row(conn, write=True)
+            if not user.is_admin:
+                # Revocation and camera changes share this transaction lock.
+                document = self._merge_inspector_cameras(user, document, current['document'])
+                settings = {**DEFAULT_SETTINGS, **current['document'].get('settings', {})}
             if current['revision'] != revision:
                 raise ValueError('Объекты изменены в другом окне. Обновите данные и повторите действие.')
             self._validate_memberships(conn, document)
@@ -246,7 +250,39 @@ class Database:
             saved_revision = row['revision']
         # The canonical document is exposed only after the transaction commits;
         # callers never display a camera number from a failed save.
+        if not user.is_admin:
+            document['workspaces'] = self._visible_workspaces(user, document)
         return (document, saved_revision) if return_document else saved_revision
+
+    @classmethod
+    def _merge_inspector_cameras(cls, user: User, incoming: dict, current: dict) -> dict:
+        """Accept property edits of existing cameras in currently assigned zones."""
+        submitted_zones, submitted_settings = WorkspaceStore._decode(incoming)
+        current_zones, current_settings = WorkspaceStore._decode(current)
+        visible = {zone.id: zone for zone in current_zones if user.id in zone.inspector_ids}
+        submitted = {zone.id: zone for zone in submitted_zones}
+        if submitted.keys() != visible.keys():
+            raise AccessDenied('Доступ к рабочим зонам изменился. Обновите данные; инспектор управляет только камерами назначенных зон.')
+        if any(submitted_settings[key] != current_settings[key]
+               for key in set(DEFAULT_SETTINGS) - PERSONAL_SETTINGS):
+            raise AccessDenied('Общую модель распознавания изменяет администратор.')
+        for zone_id, zone in submitted.items():
+            original = visible[zone_id]
+            if (zone.name, zone.inspector_ids, zone.worker_ids) != (
+                    original.name, original.inspector_ids, original.worker_ids):
+                raise AccessDenied('Название и участников рабочей зоны изменяет администратор.')
+            original_cameras = {camera.id: camera for camera in original.cameras}
+            if {camera.id for camera in zone.cameras} != original_cameras.keys():
+                raise AccessDenied('Добавление, удаление и перенос камер доступны только администратору.')
+            if any(camera.rules != original_cameras[camera.id].rules for camera in zone.cameras):
+                raise AccessDenied('Модули СИЗ изменяет администратор.')
+        merged = deepcopy(current)
+        for zone in merged['workspaces']:
+            if zone['id'] in submitted:
+                zone['cameras'] = [asdict(camera) for camera in submitted[zone['id']].cameras]
+        # Check UUID and display-ID uniqueness across hidden as well as visible zones.
+        WorkspaceStore._decode(merged)
+        return merged
 
     def save_preferences(self, token: str, values: dict) -> None:
         user = self.user(token)
@@ -471,36 +507,81 @@ class Database:
                              (Jsonb(document),))
 
     def record_event(self, token: str, camera_id: str, camera_name: str, workspace_name: str,
-                     count: int, snapshot: bytes, *, kind: str = 'no_helmet') -> int | None:
+                     count: int, snapshot: bytes, *, kind: str = 'no_helmet',
+                     worker_id: int | None = None, incident_key: str | None = None,
+                     camera_context: tuple[str, int | str, str] | None = None) -> int | None:
         user = self._recording_user(token)
         if count <= 0 or not snapshot:
             raise ValueError('Для события нужны обнаружение и кадр.')
         if not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', kind):
             raise ValueError('Некорректный вид нарушения.')
+        if worker_id is not None:
+            worker_id = self._worker_id(worker_id)
+        if incident_key is not None and (not isinstance(incident_key, str)
+                                         or not 1 <= len(incident_key) <= 200):
+            raise ValueError('Некорректный идентификатор наблюдения.')
+        if (worker_id is not None or incident_key is not None) and count != 1:
+            raise ValueError('Наблюдение рабочего должно относиться к одному человеку.')
+        if camera_context is not None:
+            if (not isinstance(camera_context, tuple) or len(camera_context) != 3
+                    or not isinstance(camera_context[0], str) or not camera_context[0]
+                    or type(camera_context[1]) not in (int, str)
+                    or camera_context[2] not in ('tcp', 'udp')):
+                raise ValueError('Некорректный контекст камеры.')
         with self.connect() as conn:
             document = self._config_row(conn)['document']
             workspace_id = None
+            assigned_workers = []
             for workspace in document['workspaces']:
                 camera = next((camera for camera in workspace['cameras'] if camera['id'] == camera_id), None)
                 if camera is not None:
                     if not user.is_admin and user.id not in workspace.get('inspector_ids', []):
                         raise AccessDenied('Нет доступа к рабочей зоне этой камеры.')
+                    if camera_context is not None and (
+                            not camera.get('enabled', True)
+                            or camera_context != (workspace['id'], camera['source'], camera.get('transport', 'tcp'))):
+                        # Inference may finish after a source or zone change in
+                        # another process. Its frame belongs to the old context.
+                        return None
                     workspace_id, workspace_name, camera_name = workspace['id'], workspace['name'], camera['name']
+                    assigned_workers = workspace.get('worker_ids', [])
                     break
             if workspace_id is None:
                 if not user.is_admin:
                     raise AccessDenied('Камера не найдена или недоступна.')
+                if camera_context is not None:
+                    return None
                 matches = [workspace['id'] for workspace in document['workspaces']
                            if workspace['name'] == workspace_name]
                 workspace_id = matches[0] if len(matches) == 1 else None
+            # A stale roster must not attribute an event to a worker who has
+            # been removed or reassigned while inference was in progress.
+            worker = None
+            if worker_id is not None and worker_id in assigned_workers:
+                worker = conn.execute('SELECT id,first_name,last_name FROM workers WHERE id=%s',
+                                      (worker_id,)).fetchone()
+            worker_id = worker['id'] if worker else None
+            worker_name = f"{worker['first_name']} {worker['last_name']}" if worker else ''
             conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (camera_id,))
-            recent = conn.execute("SELECT id FROM events WHERE camera_id=%s AND kind=%s AND occurred_at > now()-interval '30 seconds' LIMIT 1",
-                                  (camera_id, kind)).fetchone()
-            if recent:
-                return None
-            row = conn.execute('INSERT INTO events(camera_id,camera_name,workspace_name,object_count,snapshot,kind,workspace_id) '
-                               'VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id',
-                               (camera_id, camera_name, workspace_name, count, snapshot, kind, workspace_id)).fetchone()
+            if incident_key is not None:
+                recorded = conn.execute('SELECT id FROM events WHERE camera_id=%s AND kind=%s AND incident_key=%s',
+                                        (camera_id, kind, incident_key)).fetchone()
+                if recorded:
+                    # A retry after a lost writer acknowledgement must confirm
+                    # the original durable episode, never create or relabel it.
+                    return recorded['id']
+            else:
+                recent = conn.execute("SELECT id FROM events WHERE camera_id=%s AND kind=%s "
+                                      "AND incident_key IS NULL "
+                                      "AND occurred_at > now()-interval '30 seconds' LIMIT 1",
+                                      (camera_id, kind)).fetchone()
+                if recent:
+                    return None
+            row = conn.execute('INSERT INTO events(camera_id,camera_name,workspace_name,object_count,snapshot,kind,'
+                               'workspace_id,worker_id,worker_name,incident_key) '
+                               'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
+                               (camera_id, camera_name, workspace_name, count, snapshot, kind, workspace_id,
+                                worker_id, worker_name, incident_key)).fetchone()
             return row['id']
 
     def list_events(self, token: str, search: str = '', state: str = 'all', before: int | None = None,
@@ -513,14 +594,15 @@ class Database:
         with self.connect() as conn:
             visible = self._visible_ids(user, self._config_row(conn)['document'])
             return conn.execute("SELECT e.id,e.occurred_at,e.camera_name,e.workspace_name,e.workspace_id,e.kind,e.object_count,"
-                                "e.reviewed_at,e.note,u.display_name AS reviewer FROM events e "
+                                "e.worker_id,e.worker_name,e.reviewed_at,e.note,u.display_name AS reviewer FROM events e "
                                 "LEFT JOIN users u ON u.id=e.reviewed_by "
-                                "WHERE (e.camera_name ILIKE %s OR e.workspace_name ILIKE %s) "
+                                "WHERE (e.camera_name ILIKE %s OR e.workspace_name ILIKE %s "
+                                "OR e.worker_name ILIKE %s OR e.worker_id::text ILIKE %s) "
                                 "AND (%s='all' OR (%s='new' AND e.reviewed_at IS NULL) "
                                 "OR (%s='reviewed' AND e.reviewed_at IS NOT NULL)) "
                                 "AND (%s OR e.workspace_id=ANY(%s::text[])) "
                                 "AND (%s::bigint IS NULL OR e.id < %s) ORDER BY e.id DESC LIMIT %s",
-                                (f'%{search}%', f'%{search}%', state, state, state,
+                                (*([f'%{search}%'] * 4), state, state, state,
                                  user.is_admin, visible, before, before, limit)).fetchall()
 
     def event_snapshot(self, token: str, event_id: int) -> bytes:
@@ -572,6 +654,11 @@ class DatabaseWorkspaceStore(WorkspaceStore):
         self.can_manage = database.user(token).is_admin
         document, self.revision = database.load_config(token)
         self.workspaces, self.settings = self._decode(document)
+
+    @property
+    def can_edit_cameras(self) -> bool:
+        """Both roles can edit existing camera properties; saves recheck access."""
+        return True
 
     def save(self) -> None:
         document = dict(version=1, settings=dict(self.settings),
