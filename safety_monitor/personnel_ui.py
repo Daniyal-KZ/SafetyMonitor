@@ -43,10 +43,6 @@ def read_photo(path):
 class _PersonnelDialog(CreationDialog):
     """Direct database forms have their own independent background jobs."""
 
-    # Use the native title bar: CTk's Windows recolouring calls update() inside
-    # its timer, which can reenter an asynchronous save that closes the window.
-    _deactivate_windows_window_header_manipulation = True
-
     def __init__(self, master, title, size, on_saved):
         self._saving = False
         self._timer_ids = set()

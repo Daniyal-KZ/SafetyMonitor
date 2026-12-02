@@ -91,6 +91,10 @@ class JournalFrame(ctk.CTkFrame):
         self.table.configure(xscrollcommand=horizontal.set)
         self.table.bind('<<TreeviewSelect>>', self.select_event)
         self.table.bind('<Double-1>', self.open_frame)
+        self.table.bind('<Return>', self.open_frame)
+        self.empty_results = ctk.CTkLabel(journal, text='', text_color=MUTED, font=font())
+        self.clear_filter_button = button(toolbar_actions, text='Сбросить фильтры',
+                                          command=self.clear_filters, width=135)
         library.grid_columnconfigure(0, weight=1)
         library.grid_rowconfigure(1, weight=1)
         self.metadata = ctk.CTkLabel(library, text='Выберите событие в журнале.', text_color=TEXT, font=font(), wraplength=500)
@@ -144,6 +148,8 @@ class JournalFrame(ctk.CTkFrame):
         self.state_filter.grid_configure(row=1 if compact else 0, column=0 if compact else 1, sticky='w')
         self.refresh_button.grid_configure(row=1 if compact else 0, column=1 if compact else 2, sticky='w')
         self._toolbar_actions.grid_configure(row=2 if compact else 1)
+        if self.clear_filter_button.winfo_manager():
+            self._place_clear_button()
 
     def _layout_actions(self, event):
         compact = event.width / self._get_widget_scaling() < 560
@@ -176,7 +182,21 @@ class JournalFrame(ctk.CTkFrame):
     def _queue_filter(self, _event=None):
         if self._filter_after is not None:
             self.after_cancel(self._filter_after)
+            self._filter_after = None
+        requested = self._pending_page[1] if self._pending_page else self._filters
+        if self._current_filters() == requested:
+            return
         self._filter_after = self.after(250, self.refresh)
+
+    def clear_filters(self):
+        self.search.delete(0, 'end')
+        self.state_filter.set('Все')
+        self.refresh()
+
+    def _place_clear_button(self):
+        compact = self._compact_toolbar
+        self.clear_filter_button.grid(row=1 if compact else 0, column=0 if compact else 2,
+                                      sticky='w', padx=0 if compact else (8, 0), pady=(6, 0) if compact else 0)
 
     def refresh(self, reset=True):
         if self._closed:
@@ -212,12 +232,18 @@ class JournalFrame(ctk.CTkFrame):
         self._clear_selection(remember=False)
         self._image = self._placeholder
         self._rows.clear()
+        self.empty_results.grid_remove()
         self.table.delete(*self.table.get_children())
         self._update_controls()
         if refresh:
             self.refresh()
 
     def _load_page(self, pages, filters):
+        if filters != ('', 'all'):
+            self._place_clear_button()
+        else:
+            self.clear_filter_button.grid_remove()
+        self.empty_results.grid_remove()
         self._loading = True
         self._pending_page = list(pages), filters
         self._set_message('list', 'Загрузка списка…')
@@ -259,6 +285,10 @@ class JournalFrame(ctk.CTkFrame):
         self._clear_selection(remember=False)
         self.table.delete(*self.table.get_children())
         self._rows = {row['id']: row for row in rows}
+        if not rows:
+            filtered = self._filters != ('', 'all')
+            self.empty_results.configure(text='По этим фильтрам событий нет.' if filtered else 'В журнале пока нет событий.')
+            self.empty_results.grid(row=0, column=0)
         for row in rows:
             timestamp = row['occurred_at'].astimezone().strftime('%d.%m.%Y %H:%M:%S')
             self.table.insert('', 'end', iid=str(row['id']), values=(timestamp, row['workspace_name'], row['camera_name'],
@@ -376,10 +406,19 @@ class JournalFrame(ctk.CTkFrame):
         if self.tabs.get() == 'Библиотека кадров':
             self._queue_preview()
 
-    def open_frame(self, _event=None):
+    def open_frame(self, event=None):
+        if event is not None:
+            item = self.table.focus() if event.keysym == 'Return' else self.table.identify_row(event.y)
+            if not item:
+                return 'break'
+            if self.table.selection() != (item,):
+                self.table.selection_set(item)
+        if not self.table.selection():
+            return 'break'
         self.select_event()
         self.tabs.set('Библиотека кадров')
         self._queue_preview()
+        return 'break'
 
     def _queue_preview(self, _event=None):
         if self._preview_after is not None:

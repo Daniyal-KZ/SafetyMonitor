@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -21,10 +21,12 @@ class RecorderTests(unittest.TestCase):
         analysis = SimpleNamespace(frame=frame, violations=3, kind='no_helmet',
                                    violation_counts=(('no_helmet', 2), ('no_vest', 1)),
                                    on_recorded=callback)
-        try:
-            recorder.submit(SimpleNamespace(id='1', name='Camera'), 'Factory', analysis)
-        finally:
-            recorder.close()
+        with patch('safety_monitor.events.cv2.imencode', wraps=cv2.imencode) as encode:
+            try:
+                recorder.submit(SimpleNamespace(id='1', name='Camera'), 'Factory', analysis)
+            finally:
+                recorder.close()
+            encode.assert_called_once()
         self.assertEqual([(call.kwargs['kind'], call.args[4])
                           for call in database.record_event.call_args_list],
                          [('no_helmet', 2), ('no_vest', 1)])

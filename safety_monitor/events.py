@@ -1,11 +1,33 @@
 """Bounded background snapshot recorder: inference never waits for PostgreSQL."""
 
 import logging
+from dataclasses import dataclass
 import queue
 import threading
 import time
 
 import cv2
+import numpy as np
+
+
+@dataclass(eq=False)
+class _Snapshot:
+    frame: np.ndarray
+    jpeg: bytes | None = None
+
+    def encode(self) -> bytes:
+        # Only the writer thread encodes. All events sharing this capture can
+        # use the same bytes while keeping separate rows and acknowledgements.
+        if self.jpeg is None:
+            frame = self.frame
+            height, width = frame.shape[:2]
+            if width > 1280:
+                frame = cv2.resize(frame, (1280, max(1, round(height * 1280 / width))))
+            ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ok:
+                raise ValueError('Не удалось сохранить кадр.')
+            self.jpeg = encoded.tobytes()
+        return self.jpeg
 
 
 class EventRecorder:
@@ -32,9 +54,10 @@ class EventRecorder:
                        for event in events)
         else:
             raw_frame = getattr(analysis, 'raw_frame', None)
-            snapshot = analysis.frame if raw_frame is None else raw_frame
-            entries = ((kind, count, snapshot, getattr(analysis, 'on_recorded', None), None, None)
+            source_frame = analysis.frame if raw_frame is None else raw_frame
+            entries = ((kind, count, source_frame, getattr(analysis, 'on_recorded', None), None, None)
                        for kind, count in counts)
+        snapshots = {}
         for kind, count, frame, callback, worker_id, incident_key in entries:
             key = camera.id, kind, incident_key
             # Reserve before publication: a fast failed write must be able to
@@ -45,8 +68,11 @@ class EventRecorder:
                     continue
                 self._last[key] = now
             try:
+                snapshot = snapshots.get(id(frame))
+                if snapshot is None:
+                    snapshot = snapshots[id(frame)] = _Snapshot(frame)
                 self._queue.put_nowait((camera.id, camera.name, workspace_name,
-                                       count, frame, kind, callback, worker_id, incident_key,
+                                       count, snapshot, kind, callback, worker_id, incident_key,
                                        getattr(analysis, 'camera_context', None)))
             except queue.Full:
                 with self._cooldown_lock:
@@ -62,22 +88,17 @@ class EventRecorder:
     def _drain(self):
         while not self._stop.is_set() or not self._queue.empty():
             try:
-                (camera_id, camera_name, workspace, count, frame, kind, on_recorded,
+                (camera_id, camera_name, workspace, count, snapshot, kind, on_recorded,
                  worker_id, incident_key, camera_context) = self._queue.get(timeout=.2)
             except queue.Empty:
                 continue
             try:
-                height, width = frame.shape[:2]
-                if width > 1280:
-                    frame = cv2.resize(frame, (1280, round(height * 1280 / width)))
-                ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                if not ok:
-                    raise ValueError('Не удалось сохранить кадр.')
+                jpeg = snapshot.encode()
                 identity = {} if incident_key is None else {'worker_id': worker_id, 'incident_key': incident_key}
                 if camera_context is not None:
                     identity['camera_context'] = camera_context
                 event_id = self.database.record_event(self.token, camera_id, camera_name, workspace,
-                                                      count, encoded.tobytes(), kind=kind, **identity)
+                                                      count, jpeg, kind=kind, **identity)
                 self.last_error = ''
                 if event_id is not None and on_recorded is not None:
                     try:

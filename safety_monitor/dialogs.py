@@ -24,6 +24,10 @@ from .theme import (
 class CreationDialog(ctk.CTkToplevel):
     """Shared modal window with a conventional form and button bar."""
 
+    # CTk recolours Windows title bars via a nested update(); a pending save
+    # can destroy the dialog in the middle of that update. Keep the native bar.
+    _deactivate_windows_window_header_manipulation = True
+
     def __init__(self, master: ctk.CTkBaseClass, title: str,
                  size: str = "520x300", submit_text: str = "Сохранить") -> None:
         super().__init__(master)
@@ -102,9 +106,6 @@ class CreationDialog(ctk.CTkToplevel):
     def _activate(self) -> None:
         self._activate_id = None
         if self.winfo_exists():
-            if self._windows_set_titlebar_color_called:
-                self._activate_id = self.after(10, self._activate)
-                return
             center_window(self, self.master)
             self.attributes('-alpha', 1)
             self.lift()
@@ -135,17 +136,6 @@ class CreationDialog(ctk.CTkToplevel):
             except TclError:
                 pass
         super().destroy()
-
-    def _revert_withdraw_after_windows_set_titlebar_color(self):
-        # A nested Tk update may have already entered this callback at close.
-        if getattr(self, '_destroyed', False):
-            return
-        try:
-            if self.winfo_exists():
-                super()._revert_withdraw_after_windows_set_titlebar_color()
-        except TclError:
-            if not getattr(self, '_destroyed', False):
-                raise
 
     def focus_set(self):
         # A newly opened CTk window can retain this modal as the previous
@@ -320,6 +310,7 @@ class WorkspaceDialog(CreationDialog):
 
 class CameraDialog(CreationDialog):
     SOURCE_KINDS = ("IP-камера (RTSP)",)
+    SAVED_SOURCE = 'Сохранённый источник'
 
     def __init__(self, master: ctk.CTkBaseClass,
                  on_submit: Callable[[str, str, int | str, str, bool], tuple],
@@ -387,18 +378,18 @@ class CameraDialog(CreationDialog):
             self.description_entry.insert(0, camera.description)
             kind = ('Поиск камеры…' if isinstance(camera.source, int) else
                     self.SOURCE_KINDS[0] if str(camera.source).lower().startswith(("rtsp://", "rtsps://"))
-                    else 'Выберите камеру')
+                    else self.SAVED_SOURCE)
             self.source_menu.set(kind)
             self.transport_menu.set(camera.transport.upper())
             self._change_source(kind)
-            self.source_entry.insert(0, str(camera.source))
+            if kind == self.SOURCE_KINDS[0]:
+                self.source_entry.insert(0, camera.source)
         else:
             self._change_source(self.SOURCE_KINDS[0])
         self._refresh_devices()
 
     def _change_source(self, kind: str) -> None:
-        self.source_entry.delete(0, "end")
-        self._local_selected = kind not in self.SOURCE_KINDS
+        self._local_selected = kind not in (*self.SOURCE_KINDS, self.SAVED_SOURCE)
         self._selected_device = self._device_choices.get(kind) if self._local_selected else None
         if not self._local_selected:
             self._legacy_device_index = None
@@ -413,7 +404,7 @@ class CameraDialog(CreationDialog):
         rtsp = kind == self.SOURCE_KINDS[0]
         local = self._local_selected
         self.source_entry.configure(placeholder_text="rtsp://…")
-        if local:
+        if not rtsp:
             self.source_label.grid_remove()
             self._source_row.grid_remove()
         else:
@@ -422,11 +413,14 @@ class CameraDialog(CreationDialog):
         self.transport_menu.configure(state="normal" if rtsp else "disabled")
         if local:
             self._update_device_controls()
-        else:
+        elif rtsp:
             self.hint_label.grid()
             self.hint_label.configure(text='rtsp://пользователь:пароль@адрес:554/путь')
             if not getattr(self, '_saving', False):
                 self.save_button.configure(state='normal')
+        else:
+            self.hint_label.grid_remove()
+            self.save_button.configure(state='normal')
 
     def _refresh_devices(self):
         if self._jobs.running('devices') or self._destroyed:
@@ -442,7 +436,7 @@ class CameraDialog(CreationDialog):
         choices = {}
         for device in devices:
             label = device.name if names[device.name] == 1 else f'{device.name} · {device.index + 1}'
-            while label in choices or label in self.SOURCE_KINDS:
+            while label in choices or label in (*self.SOURCE_KINDS, self.SAVED_SOURCE):
                 label += f' · {device.index + 1}'
             choices[label] = device
         self._device_choices = choices
@@ -498,7 +492,9 @@ class CameraDialog(CreationDialog):
                 raise ValueError("Укажите название камеры.")
             raw = self.source_entry.get().strip()
             kind = self.source_menu.get()
-            if kind not in self.SOURCE_KINDS:
+            if kind == self.SAVED_SOURCE and self.camera is not None:
+                source = self.camera.source
+            elif kind not in self.SOURCE_KINDS:
                 if self._devices_state != 'ready' or self._selected_device is None:
                     raise ValueError("Выберите камеру из списка.")
                 source: int | str = self._selected_device.index

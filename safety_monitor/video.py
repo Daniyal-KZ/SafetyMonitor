@@ -11,6 +11,7 @@ import math
 import os
 import threading
 import time
+import tkinter as tk
 from typing import Callable
 
 import cv2
@@ -270,6 +271,7 @@ class VideoPlayerFrame(ctk.CTkFrame):
     # Logical pixels outside the video area: title 30, detail 20, borders 2.
     CHROME_HEIGHT = 52
     COMPACT_CHROME_HEIGHT = 32
+    MINIMAL_CHROME_HEIGHT = 2
 
     def __init__(
         self, master, on_status: Callable[[str, str], None] | None = None,
@@ -298,11 +300,13 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self._generation = 0
         self._closed = False
         self._after_id: str | None = None
+        self._resize_after_id: str | None = None
         self._last_packet_sequence = -1
         self._cached_frame: np.ndarray | None = None
         self._last_render_key: tuple | None = None
         self._last_status = "Отключено"
         self._compact = False
+        self._header_hidden = False
         self._placeholder = ctk.CTkImage(
             light_image=Image.new("RGB", (1, 1), _VIDEO_BACKGROUND), size=(1, 1)
         )
@@ -312,6 +316,7 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self.grid_rowconfigure(1, weight=1)
         self.grid_propagate(False)
         header = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0, height=30)
+        self._header = header
         header.grid(row=0, column=0, padx=1, pady=(1, 0), sticky="ew")
         header.grid_propagate(False)
         header.grid_columnconfigure(0, weight=1)
@@ -338,6 +343,10 @@ class VideoPlayerFrame(ctk.CTkFrame):
             compound="center", font=font(),
         )
         self.video_label.grid(row=0, column=0)
+        # A resize, DPI change or remapped tab can change the viewport while
+        # capture is idle. Fit the last available frame after geometry settles.
+        tk.Misc.bind(self.video_area, '<Configure>', self._queue_refit, add='+')
+        tk.Misc.bind(self.video_area, '<Map>', self._queue_refit, add='+')
         footer = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0, height=20)
         self._footer = footer
         footer.grid(row=2, column=0, padx=1, pady=(0, 1), sticky="ew")
@@ -349,17 +358,25 @@ class VideoPlayerFrame(ctk.CTkFrame):
             font=font(12),
         )
         self.source_label.grid(row=0, column=0, padx=8, sticky="ew")
-        self._schedule_tick()
 
-    def set_compact(self, enabled: bool) -> None:
-        """Leave more room for video in a dense wall; keep title and state dot."""
+    def set_compact(self, enabled: bool, *, hide_header: bool = False) -> None:
+        """Give a tight viewport the footer space, then the header space if necessary."""
         enabled = bool(enabled)
-        self._compact = enabled
-        if enabled:
-            self._footer.grid_remove()
+        hide_header = enabled and hide_header
+        if (self._compact, self._header_hidden) == (enabled, hide_header):
+            return
+        self._compact, self._header_hidden = enabled, hide_header
+        # CTk replays the last grid call when DPI changes. Use grid_forget()
+        # so hidden chrome stays hidden even while crossing monitors.
+        if hide_header:
+            self._header.grid_forget()
         else:
-            self._footer.grid()
-        self.video_area.grid_configure(pady=(0, 1) if enabled else 0)
+            self._header.grid(row=0, column=0, padx=1, pady=(1, 0), sticky="ew")
+        if enabled:
+            self._footer.grid_forget()
+        else:
+            self._footer.grid(row=2, column=0, padx=1, pady=(0, 1), sticky="ew")
+        self.video_area.grid(row=1, column=0, padx=1, pady=(int(hide_header), int(enabled)), sticky="nsew")
 
     @property
     def cap(self) -> cv2.VideoCapture | None:
@@ -394,6 +411,7 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self._last_packet_sequence = -1
         self._clear_frame("Подключение…")
         self._set_status("connecting", "Подключение…")
+        self._schedule_tick()
 
     def disconnect(self) -> None:
         if self._closed:
@@ -402,6 +420,9 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self._last_packet_sequence = -1
         self._clear_frame("Нет подключения")
         self._set_status("disconnected", "Отключено")
+        if self._after_id is not None:
+            self.after_cancel(self._after_id)
+            self._after_id = None
 
     def close(self, wait: bool = True) -> None:
         if self._closed:
@@ -409,6 +430,9 @@ class VideoPlayerFrame(ctk.CTkFrame):
                 self._worker.wait_closed()
             return
         self._closed = True
+        if self._resize_after_id is not None:
+            self.after_cancel(self._resize_after_id)
+            self._resize_after_id = None
         if self._after_id is not None:
             try:
                 self.after_cancel(self._after_id)
@@ -427,8 +451,15 @@ class VideoPlayerFrame(ctk.CTkFrame):
         super().destroy()
 
     def _schedule_tick(self) -> None:
-        if not self._closed:
-            self._after_id = self.after(_FRAME_INTERVAL_MS, self._tick)
+        if self._closed or self._after_id is not None or self.state == "disconnected":
+            return
+        if self.state == "error" and self.camera and not _is_rtsp(self.camera.source):
+            return  # Local capture has stopped and needs an explicit reconnect.
+        if self.state in {"error", "reconnecting"} or not self.video_area.winfo_viewable():
+            interval_ms = 200  # Keep delivering analysis while the preview is hidden.
+        else:
+            interval_ms = _FRAME_INTERVAL_MS
+        self._after_id = self.after(interval_ms, self._tick)
 
     def _tick(self) -> None:
         self._after_id = None
@@ -522,6 +553,20 @@ class VideoPlayerFrame(ctk.CTkFrame):
         self.video_label.configure(image=self._placeholder, text=text)
         self._image = self._placeholder
 
+    def _set_scaling(self, *args, **kwargs):
+        super()._set_scaling(*args, **kwargs)
+        self._queue_refit()
+
+    def _queue_refit(self, _event=None):
+        if (getattr(self, '_cached_frame', None) is not None and not self._closed
+                and self._resize_after_id is None):
+            self._resize_after_id = self.after_idle(self._refit)
+
+    def _refit(self):
+        self._resize_after_id = None
+        if not self._closed:
+            self._render_current_frame()
+
     def _render_current_frame(self) -> None:
         frame = self._cached_frame
         if frame is None or not self.video_area.winfo_viewable():
@@ -539,16 +584,21 @@ class VideoPlayerFrame(ctk.CTkFrame):
         render_key = self._analysis_context, sequence, id(frame), width, height, scaling
         if render_key == self._last_render_key:
             return
-        self._last_render_key = render_key
         physical_size = max(1, round(width * scaling)), max(1, round(height * scaling))
         interpolation = cv2.INTER_AREA if physical_size[0] < frame_width else cv2.INTER_LINEAR
-        resized = cv2.resize(frame, physical_size, interpolation=interpolation)
+        if physical_size == (frame_width, frame_height):
+            resized = frame
+        else:
+            resized = cv2.resize(frame, physical_size, interpolation=interpolation)
         if resized.ndim == 2:
             pil_image = Image.fromarray(resized).convert("RGB")
         elif resized.shape[2] == 4:
-            pil_image = Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGRA2RGBA))
+            pil_image = Image.frombuffer("RGBA", physical_size, np.ascontiguousarray(resized),
+                                         "raw", "BGRA", 0, 1)
         else:
-            pil_image = Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
+            pil_image = Image.frombuffer("RGB", physical_size, np.ascontiguousarray(resized),
+                                         "raw", "BGR", 0, 1)
         image = ctk.CTkImage(light_image=pil_image, dark_image=pil_image, size=(width, height))
         self.video_label.configure(image=image, text="")
         self._image = image
+        self._last_render_key = render_key

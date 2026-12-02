@@ -62,9 +62,11 @@ class WorkspaceManager(ctk.CTkFrame):
     def refresh(self, workspace_id: str | None = None, camera_id: str | None = None) -> None:
         self._refreshing = True
         try:
+            collapsed = {item for item in self.tree.get_children() if not self.tree.item(item, 'open')}
             self.tree.delete(*self.tree.get_children())
             for workspace in self.store.workspaces:
-                self.tree.insert("", "end", iid=f"w:{workspace.id}", text=workspace.name, open=True)
+                item = f"w:{workspace.id}"
+                self.tree.insert("", "end", iid=item, text=workspace.name, open=item not in collapsed)
                 for camera in workspace.cameras:
                     self.tree.insert(f"w:{workspace.id}", "end", iid=f"c:{camera.id}", text=camera.name)
             self.empty_label.configure(text="Нет рабочих зон" if not self.store.workspaces
@@ -86,6 +88,18 @@ class WorkspaceManager(ctk.CTkFrame):
         state = 'normal' if self.store.can_manage and self.selected_workspace_id else 'disabled'
         self.rename_button.configure(state=state)
         self.delete_button.configure(state=state)
+
+    def highlight(self, workspace_id, camera_id=None):
+        item = f'c:{camera_id}' if camera_id else f'w:{workspace_id}'
+        if not self.tree.exists(item):
+            self.refresh(workspace_id, camera_id)
+            return
+        self.selected_workspace_id, self.selected_camera_id = workspace_id, camera_id
+        if self.tree.selection() != (item,):
+            self.tree.selection_set(item)
+        self.tree.focus(item)
+        self.tree.see(item)
+        self._update_actions()
 
     def _on_select(self, _event=None) -> None:
         if self._refreshing:

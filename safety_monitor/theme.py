@@ -86,11 +86,18 @@ def option_menu(master, **kwargs):
     return SelectionField(master, **(defaults | kwargs))
 
 
+class _TabView(ctk.CTkTabview):
+    def _grid_forget_all_tabs(self, exclude_name=None):
+        # CTk delays cleanup after set(). Another selection can already be
+        # visible by the time that callback runs.
+        super()._grid_forget_all_tabs(self.get() if exclude_name is not None else None)
+
+
 def tabview(master, **kwargs):
     defaults = dict(corner_radius=5, border_width=1, border_color=BORDER, fg_color=SURFACE,
                     segmented_button_fg_color=BACKGROUND, segmented_button_selected_color=SELECTION,
                     segmented_button_selected_hover_color=SELECTION, segmented_button_unselected_color=BACKGROUND,
                     segmented_button_unselected_hover_color=SURFACE_ALT, text_color=TEXT, anchor='w')
-    tabs = ctk.CTkTabview(master, **(defaults | kwargs))
+    tabs = _TabView(master, **(defaults | kwargs))
     tabs._segmented_button.configure(font=font(13), height=32)
     return tabs

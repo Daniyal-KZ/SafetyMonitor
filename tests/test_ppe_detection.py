@@ -135,6 +135,36 @@ class PPEGeometryTests(unittest.TestCase):
         tracker.update([], .5)
         self.assertEqual(tracker.update([(PERSON, ("helmet",))], 1), [])
 
+    def test_weaker_detection_cannot_claim_an_existing_track_by_arriving_first(self):
+        shifted = BoxDetection("PERSON", .99, (170, 40, 350, 460))
+        for detections in ((shifted, PERSON), (PERSON, shifted)):
+            tracker = ViolationTracker()
+            tracker.update([(PERSON, ("helmet",))], 0)
+            original = tracker.observed[0][0]
+            tracker.update([(box, ("helmet",)) for box in detections], .2)
+            assigned = {track.box: track for track, _ in tracker.observed}
+            self.assertIs(assigned[PERSON.box], original)
+            self.assertIsNot(assigned[shifted.box], original)
+
+    def test_ambiguous_split_does_not_pass_identity_to_either_detection(self):
+        tracker = ViolationTracker()
+        tracker.update([(PERSON, ())], 0)
+        original = tracker.observed[0][0]
+        near = BoxDetection("PERSON", .99, (105, 40, 285, 460))
+        tracker.update([(PERSON, ()), (near, ())], .2)
+        self.assertNotIn(original, [track for track, _ in tracker.observed])
+
+    def test_split_tracks_stabilize_even_when_one_returns_to_an_old_box(self):
+        tracker = ViolationTracker()
+        history = []
+        for index, xs in enumerate(((100,), (96, 104), (50, 100), (20, 100), (20, 100), (20, 100))):
+            observations = [(BoxDetection("PERSON", .95, (x, 40, x+180, 460)), ()) for x in xs]
+            tracker.update(observations, index * .2)
+            history.append([track.id for track, _ in tracker.observed])
+        self.assertNotIn(history[0][0], history[-1])
+        self.assertEqual(history[-3], history[-2])
+        self.assertEqual(history[-2], history[-1])
+
 
 class WorkerMergeTests(unittest.TestCase):
     def make_dormant_worker(self):
@@ -211,14 +241,14 @@ class WorkerMergeTests(unittest.TestCase):
         self.assertEqual(dict(worker._confirm(self.observation(), self.frame, self.context, 51)[0]),
                          {"no_helmet": 1, "no_vest": 1})
 
-    def test_recovery_breaks_confirmation(self):
+    def test_uncertain_frame_pauses_confirmation_on_continuous_track(self):
         worker = self.make_dormant_worker()
         for second in range(19):
             worker._confirm(self.observation(), self.frame, self.context, second)
         self.assertEqual(worker._confirm(self.observation(()), self.frame, self.context, 19)[0], ())
-        for second in range(20, 40):
+        for second in range(20, 22):
             self.assertEqual(worker._confirm(self.observation(), self.frame, self.context, second)[0], ())
-        self.assertTrue(worker._confirm(self.observation(), self.frame, self.context, 40)[0])
+        self.assertTrue(worker._confirm(self.observation(), self.frame, self.context, 22)[0])
 
     def test_inflight_frame_does_not_publish_after_model_or_rule_change(self):
         first_started, release_first = threading.Event(), threading.Event()

@@ -9,7 +9,9 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 import math
+import logging
 import re
+import threading
 import time
 
 import cv2
@@ -23,26 +25,67 @@ _READER = None
 _LOAD_ERROR = None
 _RETRY_AFTER = 0.0
 _NUMBER = re.compile(r"[1-9][0-9]{3}")
+_OCR_LOCK = threading.RLock()
+
+
+class _RapidReader:
+    device = "cpu"
+    name = "RapidOCR"
+
+    def __init__(self):
+        from rapidocr_onnxruntime import RapidOCR
+
+        self.engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1, use_cls=False)
+
+    def read(self, crop):
+        # The default 736 px short side is intended for a document. Keep small
+        # torso crops readable without magnifying tall, narrow crops excessively.
+        height, width = crop.shape[:2]
+        self.engine.text_det.limit_side_len = min(224, max(32, 640 * min(width, height) // max(width, height)))
+        rows, _ = self.engine(crop)
+        return rows or []
+
+
+class _EasyReader:
+    name = "EasyOCR"
+
+    def __init__(self, download):
+        import easyocr
+
+        with INFERENCE_LOCK:
+            self.engine = easyocr.Reader(
+                ["en"], gpu=select_device(), model_storage_directory=str(OCR_MODEL_DIR),
+                user_network_directory=str(OCR_MODEL_DIR / "user_network"),
+                download_enabled=download, verbose=False,
+            )
+        self.device = self.engine.device
+
+    def read(self, crop):
+        import torch
+
+        with INFERENCE_LOCK, torch.inference_mode():
+            return self.engine.readtext(
+                crop, allowlist="0123456789", detail=1, paragraph=False,
+                batch_size=1, workers=0, canvas_size=640, mag_ratio=1.5,
+                min_size=10, decoder="greedy",
+            )
 
 
 def prepare_ocr(*, download: bool = False):
     """Load one local reader; only the explicit setup command downloads models."""
     global _READER, _LOAD_ERROR, _RETRY_AFTER
-    with INFERENCE_LOCK:
+    with _OCR_LOCK:
         if _READER is not None:
             return _READER
         if not download and _LOAD_ERROR is not None and time.monotonic() < _RETRY_AFTER:
             error_type, message = _LOAD_ERROR
             raise error_type(message)
         try:
-            import easyocr
-
-            _READER = easyocr.Reader(
-                ["en"], gpu=select_device(),
-                model_storage_directory=str(OCR_MODEL_DIR),
-                user_network_directory=str(OCR_MODEL_DIR / "user_network"),
-                download_enabled=download, verbose=False,
-            )
+            try:
+                _READER = _RapidReader()
+            except Exception as error:
+                logging.getLogger(__name__).info("RapidOCR unavailable, trying EasyOCR: %s", error)
+                _READER = _EasyReader(download)
             _LOAD_ERROR = None
             return _READER
         except Exception as exc:
@@ -56,17 +99,9 @@ def prepare_ocr(*, download: bool = False):
 
 
 def read_digits(crop: np.ndarray):
-    """Return EasyOCR boxes/text/confidence for one unannotated clothing crop."""
-    with INFERENCE_LOCK:
-        reader = prepare_ocr()
-        import torch
-
-        with torch.inference_mode():
-            return reader.readtext(
-                crop, allowlist="0123456789", detail=1, paragraph=False,
-                batch_size=1, workers=0, canvas_size=640, mag_ratio=1.5,
-                min_size=10, decoder="greedy",
-            )
+    """Return text polygons, strings and confidence for one raw clothing crop."""
+    with _OCR_LOCK:
+        return prepare_ocr().read(crop)
 
 
 def _numbers(results, shape, minimum_confidence):
@@ -130,12 +165,14 @@ class _TrackEvidence:
     last_read: float = -math.inf
     consumed: float = -math.inf
     confirmed: int | None = None
+    stable: bool = False
     duplicate: bool = False
 
     def clear(self):
         self.samples.clear()
         self.readings.clear()
         self.confirmed = None
+        self.stable = False
         self.duplicate = False
 
 
@@ -196,15 +233,19 @@ class TrackIdentityResolver:
                     continue
                 state = self._states[track.id] = _TrackEvidence(track, captured)
             state.last_seen = captured
-            state.readings = deque(((stamp, value) for stamp, value in state.readings
-                                    if captured - stamp <= self.evidence_seconds), maxlen=12)
+            while state.readings and captured - state.readings[0][0] > self.evidence_seconds:
+                state.readings.popleft()
             # The window limits votes used to establish an identity, not its
             # lifetime. Keep a confirmed badge while this track is continuous,
             # including when the person turns and the badge is no longer visible.
             if track.id in crowded:
                 state.clear()
                 continue
-            if captured - state.last_buffered < .2:
+            # Once a confirmed badge has been verified again, gather sharp
+            # crops shortly before the next check rather than throughout the
+            # entire interval. Continuity and overlap checks still run above.
+            if (captured < self._retry_after or captured - state.last_buffered < .2
+                    or (state.stable and captured - state.last_read < self._read_interval(state) - .4)):
                 continue
             state.last_buffered = captured
             crop = _crop(frame, track.box)
@@ -216,7 +257,7 @@ class TrackIdentityResolver:
             eligible = sorted(
                 ((state.last_read, key, state) for key, state in self._states.items()
                  if key in active_ids and key not in crowded
-                 and captured - state.last_read >= self.sample_interval),
+                 and captured - state.last_read >= self._read_interval(state)),
                 key=lambda item: (item[0], item[1]),
             )
             spent = 0
@@ -235,7 +276,9 @@ class TrackIdentityResolver:
                     numbers = _numbers(self.reader(image), image.shape, self.minimum_confidence)
                     self.last_error = ""
                     device = getattr(_READER, "device", "")
-                    self.status = "OCR · CUDA" if str(device).startswith("cuda") else "OCR · CPU" if device else ""
+                    if device:
+                        backend = "CUDA" if str(device).startswith("cuda") else "CPU"
+                        self.status = f"{_READER.name} · {backend}"
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                     self.status = ("ID: OCR не установлен" if isinstance(exc, ModuleNotFoundError)
@@ -254,6 +297,8 @@ class TrackIdentityResolver:
                         if ((state.confirmed is not None and state.confirmed != number)
                                 or (state.readings and state.readings[-1][1] != number)):
                             state.clear()
+                        if state.confirmed == number:
+                            state.stable = True
                         state.readings.append((stamp, number))
                         if len(state.readings) >= self.confirmations:
                             state.confirmed = number
@@ -273,9 +318,14 @@ class TrackIdentityResolver:
             if candidate is not None and candidates[candidate] > 1:
                 state.duplicate = True
                 state.confirmed = None
+                state.stable = False
             elif state.duplicate:
                 # After the ambiguity ends, require fresh independent observations.
                 state.clear()
             if state.confirmed is not None:
                 result[key] = state.confirmed
         return result
+
+    def _read_interval(self, state):
+        # New and disputed numbers use the fast three-frame confirmation path.
+        return max(2.0, self.sample_interval) if state.stable else self.sample_interval

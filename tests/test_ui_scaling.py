@@ -28,9 +28,32 @@ class PreferenceStore(TestStore):
 
 @unittest.skipUnless(os.getenv('SAFETY_MONITOR_TEST_UI') == '1', 'Desktop scaling test is opt-in')
 class InterfaceScalingTests(unittest.TestCase):
+    def test_fast_tab_switch_keeps_last_selected_camera_view_mapped(self):
+        import customtkinter as ctk
+        from safety_monitor.theme import tabview
+
+        root = ctk.CTk()
+        try:
+            root.attributes('-alpha', 0)
+            tabs = tabview(root)
+            tabs.pack(fill='both', expand=True)
+            preview = tabs.add('Наблюдение')
+            table = tabs.add('Камеры')
+            root.update()
+            tabs.set('Камеры')
+            tabs.set('Наблюдение')
+            root.after(200, root.quit)
+            root.mainloop()
+            self.assertTrue(preview.winfo_viewable())
+            self.assertFalse(table.winfo_viewable())
+        finally:
+            for pending in root.tk.call('after', 'info'):
+                root.tk.call('after', 'cancel', pending)
+            root.destroy()
+
     def test_live_scaling_save_failure_dialog_cancel_and_logout(self):
         import customtkinter as ctk
-        from tkinter import ttk
+        from tkinter import Wm, ttk
         from safety_monitor.app import App
         from safety_monitor.dialogs import ApplicationSettingsDialog
         from safety_monitor.models import UI_SCALE_VALUES
@@ -73,6 +96,7 @@ class InterfaceScalingTests(unittest.TestCase):
             original_rows = root.style.lookup('Camera.Treeview', 'rowheight')
             original_control_scale = root.screen.add_button._get_widget_scaling()
             original_window_scale = root._get_window_scaling()
+            size_limits = Wm.wm_minsize(root), Wm.wm_maxsize(root)
             for scale in UI_SCALE_VALUES:
                 save_scale(scale)
                 self.assertAlmostEqual(root.screen.add_button._get_widget_scaling(),
@@ -80,6 +104,7 @@ class InterfaceScalingTests(unittest.TestCase):
                 self.assertEqual(int(root.style.lookup('Camera.Treeview', 'rowheight')),
                                  round(34 * original_window_scale * scale / 100))
                 self.assertEqual(root._get_window_scaling(), original_window_scale)
+                self.assertEqual((Wm.wm_minsize(root), Wm.wm_maxsize(root)), size_limits)
             self.assertGreater(table.column('id', 'width'), original_width)
             self.assertGreater(int(root.style.lookup('Camera.Treeview', 'rowheight')), int(original_rows))
 

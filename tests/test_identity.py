@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from safety_monitor.identity import TrackIdentityResolver, _numbers
+from safety_monitor import identity
 from safety_monitor.ppe import Track
 
 
@@ -12,6 +13,16 @@ def reading(number="1234", confidence=.98):
 
 
 class IdentityTests(unittest.TestCase):
+
+    def test_missing_rapidocr_uses_existing_easyocr_without_downloading(self):
+        with (patch.object(identity, '_READER', None),
+              patch.object(identity, '_LOAD_ERROR', None),
+              patch.object(identity, '_RapidReader', side_effect=ImportError()),
+              patch.object(identity, '_EasyReader') as legacy):
+            self.assertIs(identity.prepare_ocr(), legacy.return_value)
+            self.assertIs(identity.prepare_ocr(), legacy.return_value)
+        legacy.assert_called_once_with(False)
+
     def setUp(self):
         self.frame = np.zeros((500, 800, 3), dtype=np.uint8)
         self.person = Track(1, (50, 30, 250, 470), 0)
@@ -60,6 +71,19 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(self.step(2.4), {})
         self.assertEqual(self.step(3.2), {})
         self.assertEqual(self.step(4), {1: 5678})
+
+    def test_stable_badge_is_rechecked_and_recovers_fast_cadence_after_a_change(self):
+        self.confirm()
+        self.assertEqual(self.step(2.4), {1: 1234})
+        self.reader.return_value = reading("5678")
+        with patch.object(identity, "_crop", wraps=identity._crop) as crop:
+            for t in (2.7, 3, 3.3, 3.6):
+                self.assertEqual(self.step(t), {1: 1234})
+            self.assertEqual(crop.call_count, 0)
+            self.assertEqual(self.reader.call_count, 4)
+            self.assertEqual(self.step(4.5), {})
+        self.assertEqual(self.step(5.3), {})
+        self.assertEqual(self.step(6.1), {1: 5678})
 
     def test_foreign_worker_number_clears_existing_identity(self):
         self.confirm()

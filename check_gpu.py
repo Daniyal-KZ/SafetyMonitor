@@ -75,12 +75,9 @@ def main() -> int:
     cv2.putText(crop, "1234", (24, 105), cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 0, 0), 6, cv2.LINE_AA)
     readings = read_digits(crop)
     torch.cuda.synchronize()
-    devices = {next(model.parameters()).device.type for model in (reader.detector, reader.recognizer)}
-    if devices != {"cuda"}:
-        raise RuntimeError(f"OCR parameters are on {devices}")
     if not any(text == "1234" and confidence >= .8 for _, text, confidence in readings):
         raise RuntimeError(f"OCR smoke check did not read the printed ID: {readings}")
-    print(f"OCR: inference OK, detector/recognizer=cuda, ID=1234, confidence="
+    print(f"OCR: {reader.name} on {reader.device}, ID=1234, confidence="
           f"{max(float(confidence) for _, text, confidence in readings if text == '1234'):.3f}")
     for path in paths:
         check_model(path, crop)

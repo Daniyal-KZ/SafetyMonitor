@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import customtkinter as ctk
+from customtkinter.windows.widgets.scaling import CTkScalingBaseClass
 
 from .account_ui import LoginFrame, error_text
 from .background import ViewJobs
@@ -35,10 +36,10 @@ class App(ctk.CTk):
         self._access_suspended = False
         self.title('Safety Monitor — вход')
         scale = self._get_window_scaling()
-        width = max(900, min(1280, int(self.winfo_screenwidth() / scale) - 80))
-        height = max(520, min(800, int(self.winfo_screenheight() / scale) - 100))
+        width = max(1, min(1280, int(self.winfo_screenwidth() / scale) - 80))
+        height = max(1, min(800, int(self.winfo_screenheight() / scale) - 100))
         self.geometry(f'{width}x{height}')
-        self.minsize(900, 520)
+        self.minsize(min(900, width), min(520, height))
         self.configure(fg_color=BACKGROUND)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -179,7 +180,7 @@ class App(ctk.CTk):
             self._sections[name].set_workspace(workspace.id if workspace else None,
                                                workspace.name if workspace else None)
         if name in {'Наблюдение', 'Камеры'}:
-            self.screen.paging.grid()
+            self.screen._update_paging()
             if name == 'Камеры':
                 self.screen._refresh_table()
         else:
@@ -223,7 +224,12 @@ class App(ctk.CTk):
             self._scale_var.set(self._ui_scale)
 
     def _set_scaling(self, new_widget_scaling, new_window_scaling):
-        super()._set_scaling(new_widget_scaling, new_window_scaling)
+        if new_window_scaling == self._get_window_scaling():
+            # CTk's window DPI handler pins the native min/max to the current
+            # size for a second. Zooming controls needs no window geometry change.
+            CTkScalingBaseClass._set_scaling(self, new_widget_scaling, new_window_scaling)
+        else:
+            super()._set_scaling(new_widget_scaling, new_window_scaling)
         if hasattr(self, 'style'):
             self._sync_native_widgets()
 

@@ -177,7 +177,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertIsNone(root.screen.selected_camera_id)
                 self.assertEqual(root.screen.properties_button.cget('state'), 'disabled')
                 second_tile = root.screen.tiles[second.id]
-                with patch.object(second_tile, 'connect') as connect_visible:
+                with patch.object(second_tile, 'connect', wraps=second_tile.connect) as connect_visible:
                     root.screen.connect_cameras()
                     connect_visible.assert_called_once()
                 with patch.object(second_tile, 'disconnect') as disconnect_visible:

@@ -113,6 +113,21 @@ class CameraPickerTests(unittest.TestCase):
         self.on_submit.assert_called_once_with('Camo', '', 7, 'tcp', True)
         dialog.save_changes.assert_called_once()
 
+    def test_existing_source_and_unsaved_rtsp_address_survive_form_edits(self):
+        from safety_monitor.models import Camera
+
+        dialog = self.open_dialog(Camera(name='Entry', source='older-video.avi'))
+        dialog.description_entry.insert(0, 'Updated description')
+        dialog.submit()
+        self.on_submit.assert_called_once_with('Entry', 'Updated description', 'older-video.avi', 'tcp', True)
+        self.assertNotIn(dialog.SAVED_SOURCE, dialog.source_menu.cget('values'))
+        self.switch_kind(dialog.SOURCE_KINDS[0])
+        self.assertEqual(dialog.source_entry.get(), '')
+        dialog.source_entry.insert(0, 'rtsp://test.invalid/entry')
+        self.choose('camo-device')
+        self.switch_kind(dialog.SOURCE_KINDS[0])
+        self.assertEqual(dialog.source_entry.get(), 'rtsp://test.invalid/entry')
+
     def test_duplicate_names_remain_distinct_and_refresh_follows_device_path(self):
         from safety_monitor.camera_devices import CameraDevice
 

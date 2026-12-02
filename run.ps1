@@ -40,14 +40,14 @@ switch ($Action) {
     'setup-ocr' {
         & $pythonExe -m pip install -r requirements-ocr.txt --cache-dir .cache/pip
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; prepare_ocr(download=True)'
+        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; reader = prepare_ocr(); print(reader.name, reader.device)'
     }
     'setup-gpu' {
         & $pythonExe -m pip install torch==2.14.1+cu126 torchvision==0.29.1+cu126 --index-url https://download.pytorch.org/whl/cu126 --cache-dir .cache/pip
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & $pythonExe -m pip install -r requirements-rfdetr.txt -r requirements-ocr.txt --cache-dir .cache/pip
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; prepare_ocr(download=True)'
+        & $pythonExe -c 'from safety_monitor.identity import prepare_ocr; reader = prepare_ocr(); print(reader.name, reader.device)'
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & $pythonExe check_gpu.py @ExtraArgs
     }

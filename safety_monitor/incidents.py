@@ -32,6 +32,7 @@ def appearance(frame, track):
 class RuleState:
     seconds: float = 0
     last_missing: float | None = None
+    last_observation: float = -float('inf')
     samples: int = 0
     logged: bool = False
     clear_since: float | None = None
@@ -69,11 +70,13 @@ class IncidentCoordinator:
 
     def observe(self, camera_id, token, workspace, track, missing, clear, frame, now, *, worker_id=None):
         binding = (token, track.id)
-        descriptor = appearance(frame, track)
         person = next((p for p in self.people.values()
                        if p.workspace == workspace and p.bindings.get(camera_id, (None,))[0] == binding
                        and (worker_id is None or p.worker_id in (None, worker_id))
                        and p.id not in self.claimed), None)
+        # A continuous track already has its original clothing histogram.
+        # Only a new binding or a previously unusable crop needs an image read.
+        descriptor = appearance(frame, track) if person is None or person.descriptor is None else None
         if person is None and descriptor is not None:
             candidates = []
             for candidate in self.people.values():
@@ -109,15 +112,18 @@ class IncidentCoordinator:
             del self.people[oldest.id]
         confirmed = []
         for rule in set(person.rules) | set(missing) | set(clear):
-            state = person.rules.setdefault(rule, RuleState())
-            latest = max((t for t in (state.last_missing, state.last_clear) if t is not None), default=-float('inf'))
-            if now < latest:
+            state = person.rules.get(rule)
+            if state is None:
+                state = person.rules[rule] = RuleState()
+            if now < state.last_observation:
                 continue  # Frames from another camera may arrive out of capture-time order.
+            previous = state.last_observation
+            state.last_observation = now
             if rule in missing:
                 if state.last_missing is None or now-state.last_missing > self.max_gap:
                     state.seconds = 0
                     state.samples = 0
-                else:
+                elif previous == state.last_missing:
                     state.seconds += now-state.last_missing
                 state.last_missing = now
                 state.samples += 1
@@ -126,8 +132,9 @@ class IncidentCoordinator:
                     confirmed.append(rule)
             else:
                 # Unknown/occluded equipment cannot advance the violation timer.
-                state.seconds = state.samples = 0
-                state.last_missing = None
+                if rule in clear or state.last_missing is None or now-state.last_missing > self.max_gap:
+                    state.seconds = state.samples = 0
+                    state.last_missing = None
                 if rule in clear:
                     if state.last_clear is None or now-state.last_clear > self.max_gap:
                         state.clear_since = now

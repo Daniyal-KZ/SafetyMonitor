@@ -203,6 +203,23 @@ class JournalInteractionTests(unittest.TestCase):
         self.select(1)
         self.assertIn('Рабочий: Не определён', journal.metadata.cget('text'))
 
+    def test_empty_filter_reset_and_keyboard_open(self):
+        journal = self.open_journal(2)
+        self.select(2)
+        journal.table.focus('2')
+        self.assertEqual(journal.open_frame(SimpleNamespace(keysym='Return')), 'break')
+        self.assertEqual(journal.tabs.get(), 'Библиотека кадров')
+        journal.tabs.set('Журнал')
+        journal.search.insert(0, 'missing workspace')
+        journal.refresh()
+        self.pump(lambda: not journal._loading)
+        self.assertFalse(journal.table.get_children())
+        self.assertEqual(journal.empty_results.winfo_manager(), 'grid')
+        journal.clear_filter_button.invoke()
+        self.pump(lambda: not journal._loading and len(journal.table.get_children()) == 2)
+        self.assertFalse(journal.clear_filter_button.winfo_manager())
+        self.assertFalse(journal.empty_results.winfo_manager())
+
     def test_photo_viewer_zoom_fullscreen_and_access_invalidation(self):
         from PIL import Image
 

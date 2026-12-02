@@ -77,7 +77,8 @@ class RFDETRDetector:
         import torch
         from rfdetr import RFDETRSmall
 
-        self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as weights:
+            self.digest = hashlib.file_digest(weights, "sha256").hexdigest()
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         state = checkpoint.get("model", {}) if isinstance(checkpoint, dict) else {}
         if not isinstance(state, dict) or "class_embed.weight" not in state:

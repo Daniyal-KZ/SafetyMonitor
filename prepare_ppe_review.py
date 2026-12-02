@@ -32,7 +32,7 @@ def inspect_image(record):
             rgb = im.convert('RGB')
             width, height = rgb.size
             pixels = hashlib.sha256(f'{width},{height}:'.encode()+rgb.tobytes()).hexdigest()
-            tiny = list(rgb.convert('L').resize((9, 8)).getdata())
+            tiny = rgb.convert('L').resize((9, 8)).tobytes()
             bits = ''.join('1' if tiny[y*9+x] > tiny[y*9+x+1] else '0' for y in range(8) for x in range(8))
             return {'width':width, 'height':height, 'pixels':pixels,
                     'sha256':hashlib.sha256(raw).hexdigest(), 'dhash':f'{int(bits,2):016x}'}

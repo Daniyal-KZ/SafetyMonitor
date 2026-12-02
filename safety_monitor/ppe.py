@@ -106,17 +106,55 @@ class ViolationTracker:
         self.next_id = 1
         self.observed = []
 
+    def _matches(self, observations):
+        # Match the whole frame before moving any box. A weaker detection
+        # arriving first must not steal another person's established track.
+        contenders = {}
+        proposals = {}
+        previous_ids = {track.id for track, _ in self.observed}
+        for index, (person, _) in enumerate(observations):
+            scores = []
+            active_scores = []
+            for key, track in self.tracks.items():
+                if track.kind != person.name:
+                    continue
+                score = iou(person.box, track.box)
+                if score >= .2:  # Smaller scores cannot tie a .3 match within .1.
+                    scores.append((score, key))
+                    if key in previous_ids:
+                        active_scores.append((score, key))
+            # Prefer a continuous track to a stale box in the same place.
+            # Lost tracks are considered only when no active match qualifies.
+            if active_scores and max(active_scores)[0] >= .3:
+                scores = active_scores
+            for score, key in scores:
+                contenders.setdefault(key, []).append((score, index))
+            scores.sort(reverse=True)
+            if self._unambiguous(scores):
+                proposals[index] = scores[0][1]
+        matches = {}
+        for key, scores in contenders.items():
+            scores.sort(reverse=True)
+            if self._unambiguous(scores):
+                index = scores[0][1]
+                if proposals.get(index) == key:
+                    matches[index] = key
+        return matches
+
+    @staticmethod
+    def _unambiguous(scores):
+        return scores and scores[0][0] >= .3 and (len(scores) == 1 or scores[0][0] - scores[1][0] > .1)
+
     def update(self, observations, now: float) -> list[tuple[Track, tuple[str, ...]]]:
-        self.observed = []
         self.tracks = {key: track for key, track in self.tracks.items() if now-track.last_seen <= 5.0}
         available = set(self.tracks)
         results = []
-        for person, missing in observations:
-            candidates = sorted(((iou(person.box, self.tracks[key].box), key) for key in available
-                                 if self.tracks[key].kind == person.name), reverse=True)
-            # Avoid handing one person's accumulated absence history to another.
-            if candidates and candidates[0][0] >= 0.3 and (len(candidates) == 1 or candidates[0][0]-candidates[1][0] > 0.1):
-                key = candidates[0][1]
+        observations = tuple(observations)
+        matches = self._matches(observations)
+        self.observed = []
+        for index, (person, missing) in enumerate(observations):
+            key = matches.get(index)
+            if key is not None:
                 track = self.tracks[key]
                 available.remove(key)
                 if now-track.last_seen > 1.5:

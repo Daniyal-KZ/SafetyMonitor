@@ -64,8 +64,10 @@ class CameraWallTests(unittest.TestCase):
         width, height = self.screen.wall.winfo_width(), self.screen.wall.winfo_height()
         scale = self.screen._get_widget_scaling()
         for tile in self.screen.tiles.values():
-            if not tile.winfo_ismapped():
+            if self.screen._focused_camera_id and tile.camera.id != self.screen._focused_camera_id:
                 continue
+            self.assertTrue(tile.winfo_viewable())
+            self.assertTrue(tile.video_area.winfo_viewable())
             self.assertGreaterEqual(tile.winfo_x(), -1)
             self.assertGreaterEqual(tile.winfo_y(), -1)
             self.assertLessEqual(tile.winfo_x() + tile.winfo_width(), width + 2)
@@ -96,6 +98,12 @@ class CameraWallTests(unittest.TestCase):
                     self.settle(.5)
                     self.assertEqual(tile.state, 'error' if unavailable else 'streaming')
                     self.assertNotEqual(self.screen.camera_table.set(camera.id, 'state'), 'Не подключена')
+                    if not unavailable:
+                        self.assertEqual(self.screen.connect_button.cget('state'), 'disabled')
+                        generation = tile._generation
+                        self.screen.connect_cameras()
+                        self.assertEqual(tile._generation, generation)
+                    self.assertEqual(self.screen.disconnect_button.cget('state'), 'normal')
                     self.screen._retire_tiles()
 
     def test_auto_wall_one_two_nine_and_resize_preserve_tiles(self):
@@ -116,6 +124,23 @@ class CameraWallTests(unittest.TestCase):
                     self.assertTrue(all(bool(tile._footer.winfo_ismapped()) == (count != 9)
                                         for tile in original.values()))
                 self.assertTrue(all(tile._compact == (count == 9) for tile in original.values()))
+
+    def test_small_window_keeps_nine_preview_areas_visible_when_zoom_changes(self):
+        self.root.geometry('900x520')
+        self.cameras(12)
+        original = dict(self.screen.tiles)
+        for zoom in (80, 150, 100, 150):
+            self.store.settings['ui_scale'] = zoom
+            self.screen.apply_settings()
+            self.settle()
+            for tile in self.screen.tiles.values():
+                self.assertTrue(tile.video_area.winfo_viewable())
+                self.assertGreaterEqual(tile.winfo_y(), 0)
+                self.assertLessEqual(tile.winfo_y() + tile.winfo_height(), self.screen.wall.winfo_height() + 1)
+                self.assertGreaterEqual(tile.video_area.winfo_width(), 48)
+                self.assertGreaterEqual(tile.video_area.winfo_height(), 28)
+            self.assertEqual(self.screen.tiles, original)
+            self.assertTrue(self.screen.next_button.winfo_viewable())
 
     def test_focus_escape_and_automatic_paging(self):
         # Previous saved preferences cannot force the removed manual layout.

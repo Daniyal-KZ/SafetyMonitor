@@ -72,6 +72,7 @@ class PPEDetector:
 
     def __init__(self, path: str | Path = MODEL_PATH, *, backend: str | None = None) -> None:
         self.path = resolve_model_path(path)
+        self.name = model_name(self.path)
         self.backend = backend or ("yolo" if self.path == LEGACY_MODEL_PATH else "rfdetr")
         self._model = None
         self._lock = threading.Lock()
@@ -103,6 +104,13 @@ class PPEDetector:
 
     def _analyze_yolo(self, frame, required) -> Detection:
         result = self._model.predict(frame, conf=0.4, imgsz=640, verbose=False, device=self.device)[0]
+        # Geometry, status and rendering all consume these same detections on
+        # the CPU. Transfer the packed boxes once instead of synchronizing
+        # CUDA separately for every field, class count and plotted label.
+        if getattr(result.boxes.cls, "is_cuda", False):
+            result = result.cpu()
+        class_ids = result.boxes.cls.tolist()
+        class_counts = Counter(class_ids)
         items = result.names.items() if isinstance(result.names, dict) else enumerate(result.names)
         names = {int(key): canonical_name(value) for key, value in items}
         if not any(name in {"PERSON", "HELMET", "NO HELMET"} for name in names.values()):
@@ -111,7 +119,7 @@ class PPEDetector:
         counts = []
         for rule in required:
             negative_ids = [key for key, value in names.items() if value == "NO " + RULE_CLASSES[rule]]
-            count = sum(int((result.boxes.cls == key).sum().item()) for key in negative_ids)
+            count = sum(class_counts[key] for key in negative_ids)
             if count:
                 counts.append((_KINDS[rule], count))
         violations = sum(count for _, count in counts)
@@ -133,7 +141,7 @@ class PPEDetector:
         if coordinates is not None:
             height, width = frame.shape[:2]
             for box, confidence, class_id in zip(coordinates.tolist(), result.boxes.conf.tolist(),
-                                                 result.boxes.cls.tolist(), strict=True):
+                                                 class_ids, strict=True):
                 name = names.get(int(class_id))
                 if not name or not np.isfinite(box).all() or not np.isfinite(confidence):
                     continue
@@ -165,7 +173,7 @@ class PPEDetector:
         supported = self._model.supported_rules if verified else ()
         active = tuple(rule for rule in required if rule in supported)
         observations = missing_equipment(boxes, active, frame.shape, imgsz=self._model.resolution)
-        status = f"{model_name(self.path)} · RF-DETR · {self._model.device.upper()} · объектов {len(boxes)}"
+        status = f"{self.name} · RF-DETR · {self._model.device.upper()} · объектов {len(boxes)}"
         if not verified:
             status += " · Нет полной карты классов: журнал выключен"
         elif unsupported := [RULE_LABELS[rule] for rule in required if rule not in supported]:
